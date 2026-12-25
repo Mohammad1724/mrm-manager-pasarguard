@@ -1,5 +1,5 @@
 #!/bin/bash
-# MRM Manager v1.5.23
+# MRM Manager v1.5.24
 # domain_separator.sh — separate panel and subscription domains via nginx
 
 # ─── Shared libraries ────────────────────────────────────────────────────────

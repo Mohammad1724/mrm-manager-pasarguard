@@ -1,5 +1,5 @@
 #!/bin/bash
-# MRM Backup - Database Module v1.5.23
+# MRM Backup - Database Module v1.5.24
 # SQLite/PostgreSQL/MySQL backup and restore
 # Includes live-safe export, cold copy, and probe detection
 

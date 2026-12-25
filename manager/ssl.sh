@@ -1912,6 +1912,94 @@ renew_specific_certificate() {
 
 # ─── Request New Certificate (SSL Wizard) ──────────────────────────────
 
+
+# ─── Caddy method (official PasarGuard docs) ────────────────────────────────
+# Caddy obtains and renews certificates itself and reverse-proxies to the
+# panel's Unix socket. Panel + subscription domains = one block each.
+setup_caddy_ssl() {
+    local -a domains=("$@")
+    detect_active_panel > /dev/null
+    local compose env_file
+    compose="$(get_existing_compose_file panel 2>/dev/null || true)"
+    env_file="$PANEL_DIR/.env"
+    if [[ -z "$compose" || ! -f "$compose" || ! -f "$env_file" ]]; then
+        ui_error "Panel compose/.env not found — Caddy setup needs the panel on this server."
+        return 1
+    fi
+    if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+        ui_error "python3-yaml is required to edit docker-compose safely (apt install -y python3-yaml)."
+        return 1
+    fi
+    local stamp backup_dir
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    backup_dir="$PANEL_DIR/.mrm-caddy-backup-$stamp"
+    mkdir -p "$backup_dir" && cp -a "$compose" "$env_file" "$backup_dir/" || {
+        ui_error "Could not back up compose/.env — aborted, nothing changed."
+        return 1
+    }
+    [ -f "$PANEL_DIR/Caddyfile" ] && cp -a "$PANEL_DIR/Caddyfile" "$backup_dir/"
+    ui_note "Backup: $backup_dir"
+
+    # Caddyfile: one block per domain (panel + subscription separation)
+    local d
+    : > "$PANEL_DIR/Caddyfile.tmp"
+    for d in "${domains[@]}"; do
+        printf '%s {\n\treverse_proxy unix//var/lib/pasarguard/pasarguard.socket\n}\n\n' "$d" >> "$PANEL_DIR/Caddyfile.tmp"
+    done
+    mv "$PANEL_DIR/Caddyfile.tmp" "$PANEL_DIR/Caddyfile"
+
+    # Compose: add caddy service (official docs shape), keep everything else
+    if ! python3 - "$compose" <<'PY'
+import sys, yaml
+path = sys.argv[1]
+with open(path) as f:
+    doc = yaml.safe_load(f) or {}
+services = doc.setdefault("services", {})
+services["caddy"] = {
+    "image": "caddy",
+    "restart": "always",
+    "ports": ["80:80", "443:443"],
+    "volumes": [
+        "/var/lib/pasarguard:/var/lib/pasarguard",
+        "./Caddyfile:/etc/caddy/Caddyfile",
+        "caddy_volume:/data",
+        "caddy_volume:/config",
+    ],
+}
+volumes = doc.setdefault("volumes", {})
+volumes.setdefault("caddy_volume", None)
+with open(path, "w") as f:
+    yaml.safe_dump(doc, f, sort_keys=False)
+PY
+    then
+        ui_error "Could not edit docker-compose — restoring backup."
+        cp -a "$backup_dir/$(basename "$compose")" "$compose"
+        return 1
+    fi
+
+    # .env: panel listens on the Unix socket; Caddy terminates TLS
+    sed -i -E '/^[[:space:]]*(UVICORN_PORT|UVICORN_SSL_CERTFILE|UVICORN_SSL_KEYFILE|UVICORN_UDS)[[:space:]]*=/d' "$env_file"
+    printf 'UVICORN_UDS = /var/lib/pasarguard/pasarguard.socket\n' >> "$env_file"
+
+    if ! (cd "$PANEL_DIR" && docker compose config -q 2>/dev/null); then
+        ui_error "Compose validation failed — restoring backup."
+        cp -a "$backup_dir/$(basename "$compose")" "$compose"
+        cp -a "$backup_dir/.env" "$env_file"
+        return 1
+    fi
+    ui_note "Restarting panel + Caddy (Caddy will obtain certificates automatically)…"
+    if ! (cd "$PANEL_DIR" && docker compose up -d pasarguard caddy); then
+        ui_error "Restart failed — check: docker compose -f $compose logs caddy"
+        ui_note "Backup to restore manually: $backup_dir"
+        return 1
+    fi
+    echo ""
+    ui_success "Caddy is handling HTTPS for: ${domains[*]}"
+    ui_note "Certificates are obtained and renewed by Caddy automatically."
+    ui_note "Panel/subscription separation: each domain above is its own block."
+    return 0
+}
+
 ssl_wizard() {
     init_logging
     detect_active_panel > /dev/null
@@ -1921,6 +2009,40 @@ ssl_wizard() {
         pause
         return 2
     fi
+
+    ui_menu_title "How should SSL be set up?"
+    ui_menu_item 1 "MRM method (certbot)" "certificate files in panel certs, MRM auto-renewal"
+    ui_menu_item 2 "Caddy (official PasarGuard method)" "Caddy gets + renews certs, panel/sub domain separation"
+    ui_menu_back "Cancel"
+    local method_opt
+    ui_select method_opt
+    case "$method_opt" in
+        1) ;;
+        2)
+            local caddy_count caddy_domain
+            local -a caddy_domains=()
+            ui_note "Enter the panel domain first, then the subscription domain if different."
+            ui_ask caddy_count "How many domains? (1-10)" "1"
+            if ! [[ "$caddy_count" =~ ^[0-9]+$ ]] || [[ "$caddy_count" -lt 1 ]] || [[ "$caddy_count" -gt 10 ]]; then
+                ui_error "Invalid number — enter a value from 1 to 10."
+                pause; return 1
+            fi
+            for (( i=1; i<=caddy_count; i++ )); do
+                while true; do
+                    ui_ask caddy_domain "Domain $i"
+                    caddy_domain=$(sanitize_input "$caddy_domain")
+                    validate_domain "$caddy_domain" && break
+                    ui_error "Invalid domain format: $caddy_domain"
+                done
+                caddy_domains+=("$caddy_domain")
+            done
+            if setup_caddy_ssl "${caddy_domains[@]}"; then
+                pause; return 0
+            fi
+            pause; return 1
+            ;;
+        *) return 0 ;;
+    esac
 
     ui_note "Let's Encrypt (HTTP-01). Every domain must already point to this server."
     echo ""
