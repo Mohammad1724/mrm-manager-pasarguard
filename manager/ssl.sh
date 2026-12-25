@@ -2976,15 +2976,15 @@ ssl_menu() {
                 if [[ "$days" =~ ^-?[0-9]+$ && "$days" -lt "$min_days" ]]; then min_days=$days; min_dom=$domain; fi
             done
             if [[ $min_days -le -999 ]]; then
-                ui_kv_state "Certificates" bad "${#certs[@]} found" "$min_dom is unreadable/broken"
+                ui_kv_state "Certificates" bad "${#certs[@]} found · broken" "$min_dom"
             elif [[ $min_days -lt 0 ]]; then
-                ui_kv_state "Certificates" bad "${#certs[@]} found" "$min_dom EXPIRED $(( -min_days )) days ago"
+                ui_kv_state "Certificates" bad "${#certs[@]} found · EXPIRED $(( -min_days ))d ago" "$min_dom"
             elif [[ $min_days -le $EXPIRY_CRITICAL_DAYS ]]; then
-                ui_kv_state "Certificates" bad "${#certs[@]} found" "$min_dom expires in $min_days days"
+                ui_kv_state "Certificates" bad "${#certs[@]} found · expires in ${min_days}d" "$min_dom"
             elif [[ $min_days -le $EXPIRY_WARNING_DAYS ]]; then
-                ui_kv_state "Certificates" warn "${#certs[@]} found" "$min_dom expires in $min_days days"
+                ui_kv_state "Certificates" warn "${#certs[@]} found · expires in ${min_days}d" "$min_dom"
             else
-                ui_kv_state "Certificates" ok "${#certs[@]} found" "nearest expiry: $min_dom in $min_days days"
+                ui_kv_state "Certificates" ok "${#certs[@]} found · nearest ${min_days}d" "$min_dom"
             fi
         else
             ui_kv_state "Certificates" off "None found"

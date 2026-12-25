@@ -185,7 +185,7 @@ mrm_home_subtitle() {
         fi
         return 0
     fi
-    printf 'v%s · Host: %s · Panel: %s · Data: %s' "${MRM_VERSION:-?}" "$HOST" "$PANEL" "${DATA_DIR:-/var/lib/pasarguard}"
+    printf 'v%s · Host: %s · Panel: %s' "${MRM_VERSION:-?}" "$HOST" "$PANEL"
 }
 
 uninstall_mrm_manager() {

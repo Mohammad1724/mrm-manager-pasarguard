@@ -217,7 +217,7 @@ mrm_status_panel() {
     # Backup
     BK="$(mrm_latest_backup_file)"
     if [ -n "$BK" ] && [ -f "$BK" ]; then
-        ui_kv_state "Backup" ok "$(date -r "$BK" '+%Y-%m-%d %H:%M' 2>/dev/null)" "$(basename "$BK") · $(du -h "$BK" | cut -f1)"
+        ui_kv_state "Backup" ok "$(date -r "$BK" '+%Y-%m-%d %H:%M' 2>/dev/null)" "$(du -h "$BK" | cut -f1)"
     else
         ui_kv_state "Backup" warn "No backup yet"
     fi
