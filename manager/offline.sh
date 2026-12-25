@@ -1,5 +1,5 @@
 #!/bin/bash
-# MRM Manager offline.sh — OFFLINE / IRAN MODE v1.5.27
+# MRM Manager offline.sh — OFFLINE / IRAN MODE v1.5.28
 # Iran-friendly APT/Docker mirrors and local (tarball) PasarGuard installs.
 # Safe handling of sources.list.d: third-party repos are always preserved.
 
@@ -340,9 +340,18 @@ mirrors = data.get("registry-mirrors") or []
 if mirror not in mirrors:
     mirrors.append(mirror)
 data["registry-mirrors"] = mirrors
-with open(path, "w", encoding="utf-8") as f:
-    json.dump(data, f, indent=2)
-    f.write("\n")
+import os, tempfile
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".daemon.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+        f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)
+except Exception:
+    try: os.unlink(tmp)
+    except OSError: pass
+    raise SystemExit(1)
 PYEOF
     then
         offline_restore_backup_dir "$BACKUP_DIR" >/dev/null 2>&1 || true
@@ -476,7 +485,7 @@ offline_apply_both_recommended() {
         return
     fi
     if ! offline_apply_docker_mirror "$OFFLINE_RECOMMENDED_DOCKER_MIRROR" "$BACKUP_DIR"; then
-        ui_error "Failed to apply the Docker mirror — previous configuration restored"
+        ui_error "Docker mirror failed and was restored; the APT mirror WAS updated"
         pause
         return
     fi

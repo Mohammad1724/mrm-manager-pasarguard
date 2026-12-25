@@ -11,7 +11,7 @@
 MRM_DIR="${MRM_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)}"
 [ -r "$MRM_DIR/utils.sh" ] || MRM_DIR="/opt/mrm-manager"
 # shellcheck source=/dev/null
-if [ -z "$PANEL_DIR" ]; then source "$MRM_DIR/utils.sh" 2>/dev/null || true; fi
+if [ -z "$PANEL_DIR" ] || ! declare -f mrm_env_set >/dev/null 2>&1; then source "$MRM_DIR/utils.sh" 2>/dev/null || true; fi
 # shellcheck source=/dev/null
 if ! declare -f ui_header >/dev/null 2>&1 && [ -r "$MRM_DIR/ui.sh" ]; then source "$MRM_DIR/ui.sh"; fi
 # shellcheck source=/dev/null
@@ -136,13 +136,12 @@ ph_fix_jobs() {
         [ "$VAL" = "$DEF" ] && continue
         IFS="$IFS_OLD"
         if ui_confirm "${KEY}: ${VAL:-<unset>} → ${DEF}?"; then
-            if grep -qE "^${KEY}[[:space:]]*=" "$PANEL_ENV"; then
-                sed -i "s|^${KEY}[[:space:]]*=.*|${KEY}=${DEF}|" "$PANEL_ENV"
+            if mrm_env_set "$PANEL_ENV" "$KEY" "$DEF"; then
+                ui_success "${KEY}=${DEF}"
+                CHANGED=$((CHANGED + 1))
             else
-                echo "${KEY}=${DEF}" >> "$PANEL_ENV"
+                ui_error "Could not update ${KEY} in .env"
             fi
-            ui_success "${KEY}=${DEF}"
-            CHANGED=$((CHANGED + 1))
         fi
         IFS='|'
     done

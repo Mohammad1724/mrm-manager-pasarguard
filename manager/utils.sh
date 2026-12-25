@@ -30,7 +30,7 @@ fi
 
 CONFIG_FILE="/opt/mrm-manager/panel.conf"
 MRM_VERSION_FILE="/opt/mrm-manager/VERSION"
-MRM_DEFAULT_VERSION="1.5.27"
+MRM_DEFAULT_VERSION="1.5.28"
 
 ensure_mrm_config_dir() {
     mkdir -p "$(dirname "$CONFIG_FILE")"
@@ -215,6 +215,55 @@ declare -f ui_success >/dev/null 2>&1 || ui_success() { echo "  ✔ $1"; }
 declare -f ui_warning >/dev/null 2>&1 || ui_warning() { echo "  ⚠ $1"; }
 declare -f ui_info >/dev/null 2>&1 || ui_info() { echo "  ℹ $1"; }
 declare -f ui_note >/dev/null 2>&1 || ui_note() { echo "  $1"; }
+
+# Atomic .env edit with backup. Other lines are preserved byte-for-byte, so
+# values containing " = ", &, |, quotes or $ in OTHER keys are never touched
+# (the old sed -i edits could corrupt them and were not atomic).
+# mrm_env_set <file> <KEY> <raw-value>   mrm_env_unset <file> <KEY>...
+_mrm_env_edit() {
+    local FILE="$1" MODE="$2"; shift 2
+    [ -n "$FILE" ] || return 1
+    local DIR TMP BACKUP
+    DIR="$(dirname "$FILE")"
+    [ -d "$DIR" ] || return 1
+    [ -f "$FILE" ] || : > "$FILE" || return 1
+    BACKUP="${FILE}.mrm-bak-$(date +%Y%m%d-%H%M%S)-$$"
+    cp -f "$FILE" "$BACKUP" 2>/dev/null || return 1
+    chmod 600 "$BACKUP" 2>/dev/null
+    TMP="$(mktemp "$DIR/.mrm-env.XXXXXX")" || { rm -f "$BACKUP"; return 1; }
+    if ! MRM_ENV_MODE="$MODE" python3 - "$FILE" "$TMP" "$@" <<'PY'
+import os, re, sys
+src, dst, mode = sys.argv[1], sys.argv[2], os.environ["MRM_ENV_MODE"]
+args = sys.argv[3:]
+if mode == "set":
+    keys, new_line = [args[0]], f"{args[0]}={args[1]}"
+else:
+    keys, new_line = args, None
+for k in keys:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+        sys.exit(1)
+pat = re.compile(r"^\s*(?:export\s+)?(" + "|".join(keys) + r")\s*=")
+with open(src, "rb") as f:
+    lines = f.readlines()
+out = [l for l in lines if not pat.match(l.decode("utf-8", "replace"))]
+if new_line is not None:
+    if out and not out[-1].endswith(b"\n"):
+        out[-1] += b"\n"
+    out.append((new_line + "\n").encode())
+with open(dst, "wb") as f:
+    f.writelines(out)
+    f.flush(); os.fsync(f.fileno())
+PY
+    then
+        rm -f "$TMP"; return 1
+    fi
+    chmod --reference="$FILE" "$TMP" 2>/dev/null || chmod 600 "$TMP"
+    chown --reference="$FILE" "$TMP" 2>/dev/null || true
+    mv -f "$TMP" "$FILE" || { rm -f "$TMP"; return 1; }
+    return 0
+}
+mrm_env_set()   { _mrm_env_edit "$1" set "$2" "$3"; }
+mrm_env_unset() { local F="$1"; shift; _mrm_env_edit "$F" unset "$@"; }
 
 restart_service() {
     local SERVICE="$1" COMPOSE_FILE=""

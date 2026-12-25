@@ -1,5 +1,5 @@
 #!/bin/bash
-# MRM Manager v1.5.27
+# MRM Manager v1.5.28
 # extras_advanced.sh — advanced extras (MRM-051)
 #   1) HAProxy single-port 443 (panel + subscription + node by SNI)
 #   2) Restore/convert with a different database type (SQLite <-> PostgreSQL)

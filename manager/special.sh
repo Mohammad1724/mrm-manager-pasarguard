@@ -216,17 +216,22 @@ special_install_units() {
         ui_error "Failed to enable systemd watchers"
         return 1
     fi
-    systemctl start mrm-integrator.service >/dev/null 2>&1 || true
+    if ! systemctl start mrm-integrator.service >/dev/null 2>&1; then
+        ui_warning "Watchers enabled, but the integrator did not start now — check: systemctl status mrm-integrator"
+        return 1
+    fi
     ui_success "systemd watchers installed (self-healing, update and template bridges)"
 }
 
 special_remove_units() {
-    for u in "${UNITS[@]}"; do systemctl disable --now "$u" 2>/dev/null; done
+    local RC=0
+    for u in "${UNITS[@]}"; do systemctl disable --now "$u" 2>/dev/null || true; done
     rm -f /etc/systemd/system/mrm-integrator.{service,path,timer} \
           /etc/systemd/system/mrm-panel-update.{service,path} \
-          /etc/systemd/system/mrm-template-switch.{service,path}
-    rm -f /usr/local/bin/mrm-integrator /usr/local/bin/mrm-panel-update
-    systemctl daemon-reload
+          /etc/systemd/system/mrm-template-switch.{service,path} || RC=1
+    rm -f /usr/local/bin/mrm-integrator /usr/local/bin/mrm-panel-update || RC=1
+    systemctl daemon-reload || RC=1
+    return $RC
 }
 
 special_check_requirements() {
@@ -246,7 +251,9 @@ special_check_requirements() {
     if [ ! -f "$INTEGRATE" ]; then
         ui_error "integrate-dashboard.sh not found: $INTEGRATE"; special_pause; exit 1
     fi
-    mkdir -p "$DATA_NS" "$PROFILES_DIR" "$LOG_DIR"
+    if ! mkdir -p "$DATA_NS" "$PROFILES_DIR" "$LOG_DIR"; then
+        ui_error "Could not create data directories"; special_pause; exit 1
+    fi
     ui_success "python3, template, source tree and data directories are ready"
     echo ""
 }

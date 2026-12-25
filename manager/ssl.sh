@@ -22,6 +22,7 @@ readonly SSL_BACKUP_DIR="${SSL_BACKUP_DIR:-/opt/mrm-manager/ssl-backups}"
 # MRM-045: stopped services/containers are recorded on disk so a crash,
 # SSH drop or reboot mid-renewal can still restore them on next start.
 readonly SSL_STATE_FILE="${SSL_STATE_FILE:-/opt/mrm-manager/ssl-stopped.state}"
+readonly SSL_ATTEMPT_FILE="${SSL_ATTEMPT_FILE:-$(dirname "$SSL_STATE_FILE")/ssl-le-attempts.state}"
 # Module directory: explicit CONFIG_DIR, then MRM_DIR, then wherever this file
 # lives, then the default install path (same rule as the other modules).
 if [ -z "${CONFIG_DIR:-}" ]; then
@@ -114,6 +115,8 @@ init_logging() {
     chmod 700 "$SSL_LOG_DIR" "$SSL_BACKUP_DIR" 2>/dev/null
     touch "$SSL_LOG_FILE" 2>/dev/null || return 1
     chmod 640 "$SSL_LOG_FILE" 2>/dev/null
+    _rotate_ssl_logs
+    _prune_ssl_backups
 }
 
 log_message() {
@@ -130,6 +133,127 @@ log_error() { log_message "ERROR" "$1"; }
 log_success() { log_message "SUCCESS" "$1"; }
 log_warning() { log_message "WARNING" "$1"; }
 log_debug() { [[ "${DEBUG:-0}" == "1" ]] && log_message "DEBUG" "$1"; }
+
+# Rotate a log once it grows past ~5 MiB, keeping five generations. Copy-
+# truncate (not mv) so a process holding the file open keeps writing safely.
+_rotate_one_log() {
+    local file="$1" size i
+    [[ -f "$file" ]] || return 0
+    size=$(stat -c %s "$file" 2>/dev/null || echo 0)
+    [[ "$size" =~ ^[0-9]+$ && "$size" -gt 5242880 ]] || return 0
+    rm -f "$file.5"
+    for i in 4 3 2 1; do
+        [[ -f "$file.$i" ]] && mv -f "$file.$i" "$file.$((i + 1))"
+    done
+    cp -a "$file" "$file.1" 2>/dev/null && : > "$file"
+    chmod 640 "$file" "$file.1" 2>/dev/null
+}
+_rotate_ssl_logs() {
+    _rotate_one_log "$SSL_LOG_FILE"
+    _rotate_one_log "$CERTBOT_DEBUG_LOG"
+    _rotate_one_log "${SSL_LOG_DIR}/auto-renew.log"
+}
+
+# Keep only the newest certificate backups; stale/broken-profile rescue
+# directories are pruned separately so one kind cannot evict the other.
+_prune_ssl_backups() {
+    local keep="${1:-10}" pattern entry count=0
+    [[ -d "$SSL_BACKUP_DIR" ]] || return 0
+    for pattern in 'ssl-backup-*.tar.gz' 'stale-live-*' 'broken-conf-*'; do
+        count=0
+        while IFS= read -r entry; do
+            count=$((count + 1))
+            if [[ $count -gt $keep ]]; then
+                rm -rf -- "$entry"
+            fi
+        done < <(find "$SSL_BACKUP_DIR" -maxdepth 1 -name "$pattern" -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-)
+    done
+}
+
+# Let's Encrypt rate-limit guard. Duplicate-certificate and failed-
+# validation limits are per exact name set / account+hostname, so repeated
+# fresh requests for the same domain inside an hour are almost always a
+# loop, not progress. Warn and ask; never silently burn the quota.
+_le_attempt_file() { printf '%s' "$SSL_ATTEMPT_FILE"; }
+_le_record_attempt() {
+    local domain="$1" file
+    file=$(_le_attempt_file)
+    mkdir -p "$(dirname "$file")" 2>/dev/null || return 0
+    printf '%s|%s\n' "$(date +%s)" "$domain" >> "$file" 2>/dev/null
+    chmod 600 "$file" 2>/dev/null
+    # Prune entries older than 7 days so the state stays tiny.
+    local cutoff tmp
+    cutoff=$(( $(date +%s) - 604800 ))
+    tmp=$(mktemp "$(dirname "$file")/.attempts.XXXXXX" 2>/dev/null) || return 0
+    awk -F'|' -v c="$cutoff" '$1 ~ /^[0-9]+$/ && $1 >= c' "$file" > "$tmp" 2>/dev/null \
+        && mv "$tmp" "$file" && chmod 600 "$file" 2>/dev/null
+    rm -f "$tmp"
+}
+_le_reissue_guard() {
+    local domain file now last count_week
+    file=$(_le_attempt_file); now=$(date +%s)
+    for domain in "$@"; do
+        # A still-valid LE cert for the same name means a fresh request is
+        # a duplicate issuance unless the user really wants a new key.
+        if [[ -f "/etc/letsencrypt/live/$domain/fullchain.pem" ]]; then
+            local days
+            days=$(get_cert_days_remaining "/etc/letsencrypt/live/$domain/fullchain.pem" 2>/dev/null || echo -999)
+            if [[ "$days" =~ ^-?[0-9]+$ && "$days" -gt 30 ]]; then
+                ui_warning "$domain already has a valid Let's Encrypt certificate ($days days left) — requesting another counts toward the duplicate-certificate limit (5/week)."
+                if [[ -t 0 ]]; then
+                    ui_confirm "Request a duplicate certificate for $domain anyway?" || return 1
+                fi
+            fi
+        fi
+        [[ -f "$file" ]] || continue
+        last=$(awk -F'|' -v d="$domain" '$2==d && $1 ~ /^[0-9]+$/ {t=$1} END {print t+0}' "$file" 2>/dev/null)
+        count_week=$(awk -F'|' -v d="$domain" -v c="$((now - 604800))" '$2==d && $1 >= c {n++} END {print n+0}' "$file" 2>/dev/null)
+        if [[ "$last" -gt 0 && $((now - last)) -lt 3600 ]]; then
+            ui_warning "A fresh certificate for $domain was already requested $(( (now - last) / 60 )) minute(s) ago. Repeated requests hit Let's Encrypt rate limits (failed validations: 5/hour; duplicates: 5/week)."
+            if [[ -t 0 ]]; then
+                ui_confirm "Try again now anyway?" || return 1
+            else
+                log_warning "Rate-limit guard: skipping repeated reissue for $domain"
+                return 1
+            fi
+        elif [[ "$count_week" -ge 4 ]]; then
+            ui_warning "$domain has had $count_week fresh-certificate requests this week — near the Let's Encrypt duplicate limit (5/week)."
+            if [[ -t 0 ]]; then
+                ui_confirm "Continue anyway?" || return 1
+            fi
+        fi
+    done
+    return 0
+}
+
+# Normalised reader for ssl-servers.conf: tolerates CRLF, blank lines,
+# comments, spaces around fields and a missing final newline. Prints
+# name|host|port|user|path|panel lines only.
+_read_servers() {
+    [[ -f "$SERVERS_FILE" ]] || return 0
+    local line name host port user path panel
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        local _raw="$line"; line=""
+        line=${_raw%$'\r'}
+        line=${line#"${line%%[![:space:]]*}"}
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        IFS='|' read -r name host port user path panel <<< "$line"
+        name=${name//[[:space:]]/}; host=${host//[[:space:]]/}
+        port=${port//[[:space:]]/}; user=${user//[[:space:]]/}
+        path=${path//[[:space:]]/}; panel=${panel//[[:space:]]/}
+        [[ -n "$name" && -n "$host" ]] || continue
+        printf '%s|%s|%s|%s|%s|%s\n' "$name" "$host" "${port:-22}" "${user:-root}" "$path" "$panel"
+    done < "$SERVERS_FILE"
+}
+_servers_count() { _read_servers | grep -c . || true; }
+_server_name_exists() {
+    local want="$1" name rest
+    while IFS='|' read -r name rest; do
+        [[ "$name" == "$want" ]] && return 0
+    done < <(_read_servers)
+    return 1
+}
+
 
 # ─── Cleanup & Signal Handling ─────────────────────────────────────────
 
@@ -247,9 +371,11 @@ validate_path() {
     # Check for dangerous characters
     [[ "$path" =~ [[:cntrl:]] ]] && return 1
     
-    # Must be absolute path
+    # Must be absolute, not the root or a system dir, no shell metachars
     [[ "$path" == /* ]] || return 1
-    
+    [[ "$path" != "/" && "$path" != "/etc" && "$path" != "/usr" && "$path" != "/bin" && "$path" != "/sbin" ]] || return 1
+    [[ "$path" =~ [\'\"\`$\\] ]] && return 1
+
     return 0
 }
 
@@ -648,11 +774,52 @@ check_port_availability() {
 # ─── DNS Validation ────────────────────────────────────────────────────
 
 is_ipv6_address() {
-    local address="$1"
-
+    local address="${1%%/*}"
+    address="${address#[}"; address="${address%]}"; address="${address%%\%*}"
     [[ "$address" == *:* ]] || return 1
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import ipaddress,sys; ipaddress.IPv6Address(sys.argv[1])' "$address" >/dev/null 2>&1
+        return $?
+    fi
     [[ "$address" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
     [[ "$address" != *":::"* ]] || return 1
+    return 0
+}
+
+# Canonical form for comparison: 2001:0DB8:0000::0001 == 2001:db8::1.
+_normalize_ip() {
+    local address="${1%%/*}"
+    address="${address#[}"; address="${address%]}"; address="${address%%\%*}"
+    if command -v python3 >/dev/null 2>&1; then
+        local out
+        out=$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_address(sys.argv[1]).compressed)' "$address" 2>/dev/null)             && { printf '%s' "$out"; return 0; }
+    fi
+    printf '%s' "$address" | tr '[:upper:]' '[:lower:]'
+}
+
+_local_ipv4_addresses() {
+    ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}'         | while IFS= read -r a; do validate_ip "$a" && _normalize_ip "$a"; echo; done | awk 'NF && !seen[$0]++'
+}
+_local_ipv6_addresses() {
+    ip -6 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}'         | while IFS= read -r a; do is_ipv6_address "$a" && _normalize_ip "$a"; echo; done | awk 'NF && !seen[$0]++'
+}
+
+# Behind NAT / an egress proxy the public IP seen by curl is not an address
+# bound to this host, so a DNS "mismatch" proves nothing: the domain may
+# legitimately point at the NAT ingress address. Warn, never hard-reject.
+_behind_nat() {
+    local public="$1" family="$2" local_addr
+    [[ -n "$public" ]] || return 1
+    if [[ "$family" == "6" ]]; then
+        while IFS= read -r local_addr; do
+            [[ "$(_normalize_ip "$local_addr")" == "$(_normalize_ip "$public")" ]] && return 1
+        done < <(_local_ipv6_addresses)
+    else
+        while IFS= read -r local_addr; do
+            [[ "$(_normalize_ip "$local_addr")" == "$(_normalize_ip "$public")" ]] && return 1
+        done < <(_local_ipv4_addresses)
+    fi
+    # No local global address at all also means we cannot judge.
     return 0
 }
 
@@ -718,7 +885,7 @@ get_domain_ipv4() {
         addresses="$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | while IFS= read -r address; do validate_ip "$address" && echo "$address"; done)"
     fi
 
-    printf '%s\n' "$addresses" | awk 'NF && !seen[$0]++'
+    printf '%s\n' "$addresses" | while IFS= read -r a; do [[ -n "$a" ]] && _normalize_ip "$a"; echo; done | awk 'NF && !seen[$0]++'
 }
 
 get_domain_ipv6() {
@@ -733,7 +900,7 @@ get_domain_ipv6() {
         addresses="$(getent ahostsv6 "$domain" 2>/dev/null | awk '{print $1}' | while IFS= read -r address; do is_ipv6_address "$address" && echo "$address"; done)"
     fi
 
-    printf '%s\n' "$addresses" | awk 'NF && !seen[$0]++'
+    printf '%s\n' "$addresses" | while IFS= read -r a; do [[ -n "$a" ]] && _normalize_ip "$a"; echo; done | awk 'NF && !seen[$0]++'
 }
 
 all_records_match_server() {
@@ -744,8 +911,10 @@ all_records_match_server() {
     # MRM-047: ANY matching record is enough — a healthy domain may carry
     # several A records (load balance / failover); requiring all of them
     # to be this server rejected valid domains.
+    local want
+    want=$(_normalize_ip "$server_address")
     for dns_address in "$@"; do
-        [[ "$dns_address" == "$server_address" ]] && return 0
+        [[ "$(_normalize_ip "$dns_address")" == "$want" ]] && return 0
     done
 
     return 1
@@ -776,23 +945,34 @@ validate_domain_dns() {
 
     log_info "DNS Check - Domain: $domain, Server IPv4: ${server_ipv4:-none}, Server IPv6: ${server_ipv6:-none}, A: ${domain_ipv4[*]:-none}, AAAA: ${domain_ipv6[*]:-none}"
 
+    local nat_uncertain=false
     if [[ ${#domain_ipv4[@]} -gt 0 ]]; then
         if [[ -z "$server_ipv4" ]]; then
-            ui_error "Domain has an A record, but no public IPv4 was detected on this server."
-            mismatch=true
+            ui_warning "Domain has an A record, but no public IPv4 was detected here — cannot verify it points to this server."
+            nat_uncertain=true
         elif ! all_records_match_server "$server_ipv4" "${domain_ipv4[@]}"; then
-            ui_error "One or more A records do not match this server's IPv4."
-            mismatch=true
+            if _behind_nat "$server_ipv4" 4; then
+                ui_warning "A records (${domain_ipv4[*]}) differ from the public IPv4 seen from here ($server_ipv4), but that address is not bound to this host (NAT/proxy?) — this may still be correct, so it is not treated as a definite mismatch."
+                nat_uncertain=true
+            else
+                ui_error "No A record matches this server's IPv4 ($server_ipv4)."
+                mismatch=true
+            fi
         fi
     fi
 
     if [[ ${#domain_ipv6[@]} -gt 0 ]]; then
         if [[ -z "$server_ipv6" ]]; then
-            ui_error "Domain has an AAAA record, but no public IPv6 was detected on this server."
-            mismatch=true
+            ui_warning "Domain has an AAAA record, but no public IPv6 was detected here — Let's Encrypt prefers IPv6, so renewal may fail if that AAAA does not reach this server."
+            nat_uncertain=true
         elif ! all_records_match_server "$server_ipv6" "${domain_ipv6[@]}"; then
-            ui_error "One or more AAAA records do not match this server's IPv6."
-            mismatch=true
+            if _behind_nat "$server_ipv6" 6; then
+                ui_warning "AAAA records (${domain_ipv6[*]}) differ from the public IPv6 seen from here ($server_ipv6), which is not bound to this host (NAT/proxy?) — not treated as a definite mismatch."
+                nat_uncertain=true
+            else
+                ui_error "No AAAA record matches this server's IPv6 ($server_ipv6)."
+                mismatch=true
+            fi
         fi
     fi
 
@@ -811,7 +991,10 @@ validate_domain_dns() {
         log_warning "User chose to continue despite DNS mismatch"
     fi
 
-    if [[ ${#domain_ipv4[@]} -gt 0 && ${#domain_ipv6[@]} -gt 0 ]]; then
+    if [[ "$nat_uncertain" == "true" ]]; then
+        ui_warning "DNS could not be fully verified for $domain (see above) — continuing; Let's Encrypt validation is the real test."
+        log_warning "DNS uncertain (NAT/no public address) for $domain"
+    elif [[ ${#domain_ipv4[@]} -gt 0 && ${#domain_ipv6[@]} -gt 0 ]]; then
         ui_success "DNS OK: $domain (IPv4 and IPv6)"
     elif [[ ${#domain_ipv6[@]} -gt 0 ]]; then
         ui_success "DNS OK: $domain (IPv6)"
@@ -909,22 +1092,63 @@ get_status_color() {
 # (UVICORN_SSL_CERTFILE for the panel, SSL_CERT_FILE for the node).
 # Handles every layout: LE live dir, per-domain subdir, or the official
 # flat <domain>.cer naming from the docs. Prints the domain; rc 1 unknown.
-_env_cert_domain() {
-    local env_file="$1" var_name="$2"
+# Last uncommented assignment of a variable in a .env file. Tolerates
+# `export X=`, spaces, single/double quotes, CRLF and an unquoted trailing
+# comment. A value still containing ${...} is unresolvable here → rc 1.
+_env_value() {
+    local env_file="$1" var_name="$2" line value=""
     [[ -f "$env_file" ]] || return 1
-    local path
-    path=$(grep -oE "^[[:space:]]*${var_name}[[:space:]]*=[[:space:]]*\"?[^\"]+" "$env_file" 2>/dev/null | head -1 | sed -E "s/^[^=]*=[[:space:]]*\"?//")
-    [[ -n "$path" ]] || return 1
-    local base
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        local _raw="$line"; line=""
+        line=${_raw%$'\r'}
+        if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?${var_name}[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            value="${BASH_REMATCH[2]}"
+        fi
+    done < "$env_file"
+    [[ -n "$value" ]] || return 1
+    if [[ "$value" == \"*\" ]]; then
+        value="${value#\"}"; value="${value%%\"*}"
+    elif [[ "$value" == \'*\' ]]; then
+        value="${value#\'}"; value="${value%%\'*}"
+    else
+        value="${value%%[[:space:]]#*}"
+        value="${value%"${value##*[![:space:]]}"}"
+    fi
+    [[ -n "$value" && "$value" != *'${'* ]] || return 1
+    printf '%s' "$value"
+}
+
+# First DNS SAN (else CN) of a certificate file — the honest domain when
+# the .env path itself is generic (…/certs/fullchain.pem).
+_cert_primary_domain() {
+    local cert_path="$1" san cn
+    [[ -f "$cert_path" ]] || return 1
+    san=$(openssl x509 -noout -ext subjectAltName -in "$cert_path" 2>/dev/null \
+        | grep -oE 'DNS:[^,[:space:]]+' | head -1 | cut -d: -f2-)
+    if [[ -n "$san" ]]; then printf '%s' "${san#\*.}"; return 0; fi
+    cn=$(openssl x509 -noout -subject -nameopt RFC2253 -in "$cert_path" 2>/dev/null \
+        | sed -n 's/.*CN=\([^,]*\).*/\1/p' | head -1)
+    [[ -n "$cn" ]] || return 1
+    printf '%s' "${cn#\*.}"
+}
+
+_env_cert_domain() {
+    local env_file="$1" var_name="$2" path base dom
+    path=$(_env_value "$env_file" "$var_name") || return 1
+    path="${path%/}"
     base=$(basename "$path")
     if [[ "$base" == *.cer ]]; then
-        printf '%s' "${base%.cer}"
+        dom="${base%.cer}"
+        validate_domain "$dom" && { printf '%s' "$dom"; return 0; }
+        return 1
+    fi
+    dom=$(basename "$(dirname "$path")")
+    if [[ -n "$dom" && "$dom" != "certs" && "$dom" != "." && "$dom" != "/" ]] && validate_domain "$dom"; then
+        printf '%s' "$dom"
         return 0
     fi
-    local dom
-    dom=$(basename "$(dirname "$path")")
-    [[ -n "$dom" && "$dom" != "certs" ]] || return 1
-    printf '%s' "$dom"
+    # Generic layout: ask the certificate itself.
+    _cert_primary_domain "$path"
 }
 
 discover_all_certificates() {
@@ -934,6 +1158,22 @@ discover_all_certificates() {
     # that expires SOONER than the LE cert is still reported — otherwise a
     # fresh LE cert hides the expired copy the panel actually serves.
     local -A seen_days=()
+    local -A seen_paths=()
+    local -A seen_identity=()
+    # Same file (symlink/copy of the same serial) must count once; a stale
+    # copy with a different serial is still reported (MRM-045).
+    _discovery_seen() {
+        local d="$1" cp="$2" canon serial
+        canon=$(readlink -f "$cp" 2>/dev/null || printf '%s' "$cp")
+        [[ -n "${seen_paths[$canon]:-}" ]] && return 0
+        serial=$(openssl x509 -noout -serial -in "$cp" 2>/dev/null | cut -d= -f2)
+        if [[ -n "$serial" && -n "${seen_identity[$serial]:-}" ]]; then
+            return 0
+        fi
+        seen_paths["$canon"]=1
+        [[ -n "$serial" ]] && seen_identity["$serial"]=1
+        return 1
+    }
     
     # 1. Let's Encrypt certificates
     if [[ -d "/etc/letsencrypt/live" ]]; then
@@ -951,6 +1191,7 @@ discover_all_certificates() {
             status=$(get_cert_status "$days")
             [[ -n "$(_cert_health_issue "$cert_path" "$dir/privkey.pem")" ]] && status="BROKEN"
 
+            _discovery_seen "$domain" "$cert_path" && continue
             results+=("le|$domain|$cert_path|$days|$status")
             seen_domains["$domain"]=1
             seen_days["$domain"]="$days"
@@ -970,12 +1211,13 @@ discover_all_certificates() {
             local days status
             days=$(get_cert_days_remaining "$cert_path")
             # Skip only when an equal-or-better copy was already reported
-            if [[ -n "${seen_domains[$domain]}" && "$days" -ge "${seen_days[$domain]:-99999}" ]]; then
+            if [[ -n "${seen_domains[$domain]:-}" && "$days" -ge "${seen_days[$domain]:-99999}" ]]; then
                 continue
             fi
             status=$(get_cert_status "$days")
             [[ -n "$(_cert_health_issue "$cert_path" "$dir/privkey.pem")" ]] && status="BROKEN"
 
+            _discovery_seen "$domain" "$cert_path" && continue
             results+=("panel|$domain|$cert_path|$days|$status")
             seen_days["$domain"]="$days"
             seen_domains["$domain"]=1
@@ -995,14 +1237,16 @@ discover_all_certificates() {
             local days status
             days=$(get_cert_days_remaining "$cert_path")
             # Skip only when an equal-or-better copy was already reported
-            if [[ -n "${seen_domains[$domain]}" && "$days" -ge "${seen_days[$domain]:-99999}" ]]; then
+            if [[ -n "${seen_domains[$domain]:-}" && "$days" -ge "${seen_days[$domain]:-99999}" ]]; then
                 continue
             fi
             status=$(get_cert_status "$days")
             [[ -n "$(_cert_health_issue "$cert_path" "$dir/privkey.pem")" ]] && status="BROKEN"
 
+            _discovery_seen "$domain" "$cert_path" && continue
             results+=("node|$domain|$cert_path|$days|$status")
             seen_days["$domain"]="$days"
+            seen_domains["$domain"]=1
         done
     fi
 
@@ -1012,8 +1256,10 @@ discover_all_certificates() {
         for flat in fullchain.pem ssl_cert.pem; do
             [[ -f "$PANEL_DEF_CERTS/$flat" ]] || continue
             local flat_days flat_status
+            _discovery_seen "default" "$PANEL_DEF_CERTS/$flat" && continue
             flat_days=$(get_cert_days_remaining "$PANEL_DEF_CERTS/$flat")
             flat_status=$(get_cert_status "$flat_days")
+            [[ -n "$(_cert_health_issue "$PANEL_DEF_CERTS/$flat")" ]] && flat_status="BROKEN"
             results+=("panel|default|$PANEL_DEF_CERTS/$flat|$flat_days|$flat_status")
         done
     fi
@@ -1021,8 +1267,10 @@ discover_all_certificates() {
         for flat in ssl_cert.pem fullchain.pem; do
             [[ -f "$NODE_DEF_CERTS/$flat" ]] || continue
             local flat_days flat_status
+            _discovery_seen "default" "$NODE_DEF_CERTS/$flat" && continue
             flat_days=$(get_cert_days_remaining "$NODE_DEF_CERTS/$flat")
             flat_status=$(get_cert_status "$flat_days")
+            [[ -n "$(_cert_health_issue "$NODE_DEF_CERTS/$flat")" ]] && flat_status="BROKEN"
             results+=("node|default|$NODE_DEF_CERTS/$flat|$flat_days|$flat_status")
         done
     fi
@@ -1032,7 +1280,8 @@ discover_all_certificates() {
     # by the official installer's --ssl-domain wizard (MRM-044)
     local cert_base cert_label cer_file cer_domain cer_days cer_status
     for cert_base in "$PANEL_DEF_CERTS" "$NODE_DEF_CERTS"; do
-        [[ -d "$cert_base" ]] || continue
+        [[ -n "$cert_base" && -d "$cert_base" ]] || continue
+        [[ "$cert_base" == "$NODE_DEF_CERTS" && "$NODE_DEF_CERTS" == "$PANEL_DEF_CERTS" ]] && continue
         if [[ "$cert_base" == "$PANEL_DEF_CERTS" ]]; then
             cert_label="panel"
         elif [[ "$cert_base" == "$NODE_DEF_CERTS" ]]; then
@@ -1044,11 +1293,12 @@ discover_all_certificates() {
             [[ -f "$cer_file" ]] || continue
             cer_domain=$(basename "$cer_file" .cer)
             cer_days=$(get_cert_days_remaining "$cer_file")
-            if [[ -n "${seen_domains[$cer_domain]}" && "$cer_days" -ge "${seen_days[$cer_domain]:-99999}" ]]; then
+            if [[ -n "${seen_domains[$cer_domain]:-}" && "$cer_days" -ge "${seen_days[$cer_domain]:-99999}" ]]; then
                 continue
             fi
             cer_status=$(get_cert_status "$cer_days")
             [[ -n "$(_cert_health_issue "$cer_file" "$cer_file.key")" ]] && cer_status="BROKEN"
+            _discovery_seen "$cer_domain" "$cer_file" && continue
             results+=("$cert_label|$cer_domain|$cer_file|$cer_days|$cer_status")
             seen_domains["$cer_domain"]=1
             seen_days["$cer_domain"]="$cer_days"
@@ -1096,8 +1346,10 @@ show_certificate_expiry() {
         formatted_date=$(date -d "$expiry_date" "+%Y-%m-%d" 2>/dev/null || echo "${expiry_date:0:10}")
 
         case "$status" in
-            EXPIRED|CRITICAL) expired_domains+=("$domain") ;;
-            WARNING) expiring_domains+=("$domain") ;;
+            EXPIRED|CRITICAL|BROKEN)
+                [[ " ${expired_domains[*]:-} " == *" $domain "* ]] || expired_domains+=("$domain") ;;
+            WARNING)
+                [[ " ${expiring_domains[*]:-} " == *" $domain "* ]] || expiring_domains+=("$domain") ;;
         esac
 
         local src_text mode role=""
@@ -1260,6 +1512,10 @@ _cert_authenticator() {
         | head -1 | sed 's/^[^=]*=[[:space:]]*//' | tr -d ' "'
 }
 
+# DNS-01 authenticators never need port 80, so web services must not be
+# stopped for them.
+_is_dns01_auth() { [[ "$1" == dns-* || "$1" == "manual" ]]; }
+
 # Show the most relevant part of a failed certbot run + actionable hints
 _show_certbot_failure() {
     local output_file="$1" domain="$2"
@@ -1299,6 +1555,7 @@ _archive_certbot_failure() {
         cat "$output_file" 2>/dev/null
         echo ""
     } >> "$CERTBOT_DEBUG_LOG" 2>/dev/null
+    _rotate_one_log "$CERTBOT_DEBUG_LOG"
 }
 
 # MRM-041: find a renewal profile whose domain list covers $1.
@@ -1428,9 +1685,16 @@ _renew_le_certificates() {
         a_recs=()
         mapfile -t a_recs < <(get_domain_ipv4 "$domain")
         if [[ ${#a_recs[@]} -eq 0 ]]; then
-            dns_bad+=("$domain — no A record found")
+            # AAAA-only is valid; only flag when nothing resolves at all.
+            local _aaaa_probe=()
+            mapfile -t _aaaa_probe < <(get_domain_ipv6 "$domain")
+            [[ ${#_aaaa_probe[@]} -eq 0 ]] && dns_bad+=("$domain — no A or AAAA record found")
         elif [[ -n "$srv4" ]] && ! all_records_match_server "$srv4" "${a_recs[@]}"; then
-            dns_bad+=("$domain — A: ${a_recs[*]} but this server is $srv4")
+            if _behind_nat "$srv4" 4; then
+                ui_warning "$domain: A (${a_recs[*]}) differs from public IPv4 seen here ($srv4), which is not bound locally (NAT/proxy?) — not skipping; validation will tell."
+            else
+                dns_bad+=("$domain — A: ${a_recs[*]} but this server is $srv4")
+            fi
         fi
         # MRM-046: Let's Encrypt prefers IPv6 — a wrong AAAA fails renewal
         # even when A is correct. Warn (skip prompt covers it) instead of
@@ -1439,15 +1703,19 @@ _renew_le_certificates() {
         mapfile -t aaaa_recs < <(get_domain_ipv6 "$domain")
         if [[ ${#aaaa_recs[@]} -gt 0 ]]; then
             if [[ -z "$srv6" ]]; then
-                dns_bad+=("$domain — has AAAA (${aaaa_recs[*]}) but no public IPv6 detected here")
+                ui_warning "$domain has AAAA (${aaaa_recs[*]}) but no public IPv6 detected here — Let's Encrypt prefers IPv6; renewal may fail if that AAAA does not reach this server."
             elif ! all_records_match_server "$srv6" "${aaaa_recs[@]}"; then
-                dns_bad+=("$domain — AAAA: ${aaaa_recs[*]} but this server is $srv6")
+                if _behind_nat "$srv6" 6; then
+                    ui_warning "$domain: AAAA (${aaaa_recs[*]}) differs from public IPv6 seen here ($srv6), not bound locally (NAT/proxy?) — not skipping."
+                else
+                    dns_bad+=("$domain — AAAA: ${aaaa_recs[*]} but this server is $srv6")
+                fi
             fi
         fi
     done
     if [[ ${#dns_bad[@]} -gt 0 ]]; then
         echo ""
-        ui_warning "DNS pre-check — these point elsewhere and will be SKIPPED:"
+        ui_warning "DNS pre-check — these definitely point elsewhere and can be SKIPPED:"
         local bad_entry
         for bad_entry in "${dns_bad[@]}"; do
             ui_bullet "$bad_entry"
@@ -1521,22 +1789,46 @@ _renew_le_certificates() {
             fi
         done
     fi
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    # Rate-limit guard for fresh reissues, asked BEFORE anything stops.
+    if [[ ${#missing_profile[@]} -gt 0 || ${#broken_profile[@]} -gt 0 ]]; then
+        local -a _reissue_domains=()
+        local _rd
+        for _rd in "${domains[@]}"; do
+            [[ ! -f "/etc/letsencrypt/renewal/${_rd}.conf" ]] || _renewal_profile_broken "$_rd"                 && _reissue_domains+=("$_rd")
+        done
+        if [[ ${#_reissue_domains[@]} -gt 0 ]] && ! _le_reissue_guard "${_reissue_domains[@]}"; then
+            ui_warning "Renewal cancelled by the rate-limit guard — services were not stopped."
+            return 1
+        fi
+    fi
+
+    # DNS-01 first, while web services are still up; standalone certs stop
+    # services lazily, only when the first one is reached.
+    local -a _dns_first=() _http_later=()
+    for domain in "${domains[@]}"; do
+        local _a _alt
+        _a=$(_cert_authenticator "$domain")
+        if [[ -z "$_a" ]] && _alt=$(_find_renewal_name_for_domain "$domain"); then
+            _a=$(_cert_authenticator "$_alt")
+        fi
+        if _is_dns01_auth "$_a" && [[ -f "/etc/letsencrypt/renewal/${domain}.conf" ]] && ! _renewal_profile_broken "$domain"; then
+            _dns_first+=("$domain")
+        else
+            _http_later+=("$domain")
+        fi
+    done
+    domains=("${_dns_first[@]}" "${_http_later[@]}")
+    local _services_stopped=0
+    if [[ ${#_dns_first[@]} -gt 0 ]]; then
+        ui_note "DNS-01 certificate(s) renew first — web services stay up for those."
+    fi
+    if [[ ${#_http_later[@]} -gt 0 ]] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
         ufw allow "$HTTP_PORT/tcp" >/dev/null 2>&1 && log_info "ufw: allowed $HTTP_PORT/tcp for HTTP-01"
     fi
 
-    ui_step 1 3 "Stopping web services"
-    stop_web_services
+    ui_step 1 3 "Renewing certificates"
 
-    if ! check_port_availability "$HTTP_PORT" 5; then
-        ui_error "Port $HTTP_PORT is still in use"
-        restore_services
-        return 1
-    fi
-
-    ui_step 2 3 "Renewing certificates"
-
-    local renewed=0 failed=0 rc=0
+    local renewed=0 failed=0 not_due=0 rc=0
     local -a renewed_domains=()
     local tmp_out auth renew_name san_covered
     local recovery=0 bconf bbackup
@@ -1551,6 +1843,18 @@ _renew_le_certificates() {
         # DNS-01 certs must renew with their saved plugin — forcing
         # --standalone on them would break the renewal (MRM-039)
         auth=$(_cert_authenticator "$renew_name")
+
+        if ! _is_dns01_auth "$auth" && [[ $_services_stopped -eq 0 ]]; then
+            ui_step 2 3 "Stopping web services for HTTP-01"
+            stop_web_services
+            _services_stopped=1
+            if ! check_port_availability "$HTTP_PORT" 5; then
+                ui_error "Port $HTTP_PORT is still in use — remaining HTTP-01 renewals skipped"
+                failed=$((failed + 1))
+                _archive_certbot_failure "$tmp_out" "$domain"
+                continue
+            fi
+        fi
 
         rc=0
         if [[ -n "$auth" && "$auth" != "standalone" ]]; then # MRM-047: keep saved authenticator
@@ -1593,10 +1897,16 @@ _renew_le_certificates() {
                 san_covered=1
                 auth=$(_cert_authenticator "$renew_name")
                 rc=0
+                if ! _is_dns01_auth "$auth" && [[ $_services_stopped -eq 0 ]]; then
+                    stop_web_services; _services_stopped=1
+                    check_port_availability "$HTTP_PORT" 5 || { ui_error "Port $HTTP_PORT is still in use"; rc=1; }
+                fi
+                if [[ $rc -eq 0 ]]; then
                 if [[ -n "$auth" && "$auth" != "standalone" ]]; then # MRM-047: keep saved authenticator
                     _certbot renew --cert-name "$renew_name" --non-interactive >"$tmp_out" 2>&1 || rc=$?
                 else
                     _certbot renew --cert-name "$renew_name" --standalone --non-interactive >"$tmp_out" 2>&1 || rc=$?
+                fi
                 fi
             else
                 ui_task_note "renewal profile missing — requesting a fresh certificate"
@@ -1612,7 +1922,11 @@ _renew_le_certificates() {
                     ui_error "Stale live directory for $domain could not be removed — reissue skipped"
                     rc=1
                 else
+                    if [[ $_services_stopped -eq 0 ]]; then
+                        stop_web_services; _services_stopped=1
+                    fi
                     rc=0
+                    _le_record_attempt "$domain"
                     _certbot certonly --standalone \
                         --non-interactive --agree-tos \
                         --email "$reissue_email" \
@@ -1625,6 +1939,7 @@ _renew_le_certificates() {
         if [[ $rc -eq 0 ]] && grep -qiE 'not yet due|no renewals were attempted' "$tmp_out"; then
             ui_task_done ok "$domain already valid (not due yet)"
             log_info "Not due yet: $domain"
+            not_due=$((not_due + 1))
         elif [[ $rc -eq 0 ]]; then
             ui_task_done ok "$domain renewed"
             if [[ $san_covered -eq 1 ]]; then
@@ -1651,8 +1966,10 @@ _renew_le_certificates() {
     rm -f "$tmp_out"
 
     echo ""
-    ui_step 3 3 "Restoring services"
-    restore_services
+    if [[ $_services_stopped -eq 1 ]]; then
+        ui_step 3 3 "Restoring services"
+        restore_services
+    fi
     # Only restart panel/node when something actually renewed (fresh certs to load)
     if [[ $renewed -gt 0 ]]; then
         restart_panel_services "panel" || ui_warning "Panel did not restart — it still serves the old certificate until restarted."
@@ -1662,6 +1979,7 @@ _renew_le_certificates() {
     echo ""
     if [[ $failed -eq 0 ]]; then ui_box_start ok "Renewal finished"; else ui_box_start warn "Renewal finished with errors"; fi
     ui_box_line "Renewed" "$renewed"
+    ui_box_line "Already valid (not due)" "$not_due"
     ui_box_line "Failed" "$failed"
     ui_box_end
 
@@ -1708,6 +2026,16 @@ _request_new_certificates() {
         fi
     fi
 
+    # Dedupe input so the same name is never requested twice in one run.
+    local -a _uniq=() _seen_d=()
+    local _dd
+    for _dd in "${domains[@]}"; do
+        [[ " ${_seen_d[*]:-} " == *" $_dd "* ]] && continue
+        _seen_d+=("$_dd"); _uniq+=("$_dd")
+    done
+    domains=("${_uniq[@]}")
+    _le_reissue_guard "${domains[@]}" || { ui_warning "Cancelled by the rate-limit guard."; return 1; }
+
     echo ""
     ui_step 1 4 "Validating DNS"
 
@@ -1744,6 +2072,7 @@ _request_new_certificates() {
     ui_step 3 4 "Requesting certificates"
 
     local success=0 failed=0 rc=0
+    local -a succeeded_domains=()
     local tmp_out
     tmp_out=$(mktemp /tmp/ssl-manager-cb.XXXXXX)
 
@@ -1751,6 +2080,7 @@ _request_new_certificates() {
         ui_task "Requesting $domain"
 
         rc=0
+        _le_record_attempt "$domain"
         _certbot certonly --standalone \
             --non-interactive --agree-tos \
             --email "$email" \
@@ -1761,6 +2091,7 @@ _request_new_certificates() {
             ui_task_done ok
             log_success "New certificate: $domain"
             success=$((success + 1))
+            succeeded_domains+=("$domain")
             _update_cert_paths "$domain"
         else
             ui_task_done bad
@@ -1789,9 +2120,10 @@ _request_new_certificates() {
     ui_box_line "Failed" "$failed"
     ui_box_end
 
-    _offer_sync "${valid_domains[@]}"
+    # Sync only what was actually issued — never push a stale/failed name.
+    [[ ${#succeeded_domains[@]} -gt 0 ]] && _offer_sync "${succeeded_domains[@]}"
 
-    return 0
+    [[ $failed -eq 0 ]]
 }
 
 # ─── Helper: Update Certificate Paths ──────────────────────────────────
@@ -2171,7 +2503,7 @@ ssl_wizard() {
     fi
 
     echo ""
-    ui_success "Certificate issued for $primary_domain"
+    ui_success "Certificate issued for ${domain_list[*]}"
     echo ""
 
     # Configure usage
@@ -2221,6 +2553,15 @@ _request_certificate() {
     fi
     ui_success "API reachable"
 
+    local -a _uniq=() _seen_d=()
+    local _dd
+    for _dd in "${domains[@]}"; do
+        [[ " ${_seen_d[*]:-} " == *" $_dd "* ]] && continue
+        _seen_d+=("$_dd"); _uniq+=("$_dd")
+    done
+    domains=("${_uniq[@]}")
+    _le_reissue_guard "${domains[@]}" || { ui_warning "Cancelled by the rate-limit guard — services were not stopped."; return 1; }
+
     # Step 2: Validate DNS
     ui_step 2 5 "Validating DNS"
     for domain in "${domains[@]}"; do
@@ -2248,10 +2589,10 @@ _request_certificate() {
     fi
     ui_success "Port $HTTP_PORT is free"
     
-    # Build domain flags
-    local domain_flags=""
+    local -a domain_flags=()
     for d in "${domains[@]}"; do
-        domain_flags+=" -d $d"
+        domain_flags+=(-d "$d")
+        _le_record_attempt "$d"
     done
     
     # Step 5: Request certificate
@@ -2264,7 +2605,7 @@ _request_certificate() {
         --email "$email" \
         --preferred-challenges http \
         --http-01-port "$HTTP_PORT" \
-        $domain_flags > "$CERTBOT_DEBUG_LOG" 2>&1; then
+        "${domain_flags[@]}" > "$CERTBOT_DEBUG_LOG" 2>&1; then
         
         ui_success "Certificate obtained"
         log_success "Certificate obtained for ${domains[*]}"
@@ -2299,6 +2640,10 @@ _process_panel() {
     ui_select path_opt
 
     local target_dir="$PANEL_DEF_CERTS"
+    if [[ "$path_opt" != "1" && "$path_opt" != "2" ]]; then
+        ui_error "Invalid selection — nothing changed."
+        return 1
+    fi
     if [[ "$path_opt" == "2" ]]; then
         ui_ask custom_path "Directory"
         custom_path=$(sanitize_input "$custom_path")
@@ -2357,6 +2702,10 @@ _process_node() {
     ui_select path_opt
 
     local target_dir="$NODE_DEF_CERTS"
+    if [[ "$path_opt" != "1" && "$path_opt" != "2" ]]; then
+        ui_error "Invalid selection — nothing changed."
+        return 1
+    fi
     if [[ "$path_opt" == "2" ]]; then
         ui_ask custom_path "Directory"
         custom_path=$(sanitize_input "$custom_path")
@@ -2440,7 +2789,7 @@ _offer_sync() {
     [[ ! -f "$SERVERS_FILE" || ! -s "$SERVERS_FILE" ]] && return
     
     local count
-    count=$(wc -l < "$SERVERS_FILE" 2>/dev/null || echo "0")
+    count=$(_servers_count)
     
     echo ""
     ui_kv "Remote servers" "$count configured"
@@ -2468,42 +2817,67 @@ _sync_domain_to_all() {
         else
             ui_task_done bad
         fi
-    done < "$SERVERS_FILE"
+    done < <(_read_servers)
 }
 
 _sync_to_server() {
     local host="$1" port="$2" user="$3" remote_base="$4" domain="$5" local_path="$6" panel="$7"
     local remote_path="$remote_base/$domain"
-    
-    # Create directory
+    # Everything below lands in a remote shell — validate, never trust the
+    # servers file blindly.
+    if ! [[ "$host" =~ ^[A-Za-z0-9._-]+$ && "$port" =~ ^[0-9]+$ && "$user" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ \
+         && "$remote_base" =~ ^/[A-Za-z0-9._/-]+$ && "$remote_base" != *".."* ]] \
+         || ! validate_domain "$domain"; then
+        log_error "Refusing to sync: invalid server/domain values for $host"
+        return 1
+    fi
+    [[ -f "$local_path/fullchain.pem" && -f "$local_path/privkey.pem" ]] || return 1
+    local stamp backup_path
+    stamp=$(date +%Y%m%d-%H%M%S)
+    backup_path="$remote_path/.mrm-backup-$stamp"
+
+    # Create the target dir private, and back up any existing pair BEFORE
+    # overwriting it. The private key is streamed into a 600 temp file
+    # under umask 077 and renamed — it is never world-readable, not even
+    # for the moment between scp and a later chmod.
     if ! ssh -n -o ConnectTimeout="$SSH_TIMEOUT" -o BatchMode=yes -p "$port" \
-         "$user@$host" "mkdir -p '$remote_path'" 2>/dev/null; then
+         "$user@$host" "umask 077; mkdir -p '$remote_path' && chmod 700 '$remote_path'" 2>/dev/null; then
         log_error "Failed to create directory on $host"
         return 1
     fi
-    
-    # Copy files
-    if ! scp -o ConnectTimeout="$SSH_TIMEOUT" -o BatchMode=yes -P "$port" \
-         "$local_path/fullchain.pem" "$local_path/privkey.pem" \
-         "$user@$host:$remote_path/" </dev/null 2>/dev/null; then
-        log_error "Failed to copy files to $host"
+    if ! ssh -n -o ConnectTimeout="$SSH_TIMEOUT" -o BatchMode=yes -p "$port" \
+         "$user@$host" "if [ -e '$remote_path/fullchain.pem' ] || [ -e '$remote_path/privkey.pem' ]; then umask 077; mkdir -p '$backup_path' && chmod 700 '$backup_path' && cp -a '$remote_path/fullchain.pem' '$remote_path/privkey.pem' '$backup_path/' 2>/dev/null; fi" 2>/dev/null; then
+        log_error "Remote backup before sync failed on $host — nothing overwritten"
         return 1
     fi
-    
-    # Set permissions and restart
+    if ! ssh -o ConnectTimeout="$SSH_TIMEOUT" -o BatchMode=yes -p "$port" \
+         "$user@$host" "umask 077; cat > '$remote_path/.privkey.pem.mrm-new' && chmod 600 '$remote_path/.privkey.pem.mrm-new'" \
+         < "$local_path/privkey.pem" 2>/dev/null; then
+        log_error "Failed to copy private key to $host"
+        return 1
+    fi
+    if ! ssh -o ConnectTimeout="$SSH_TIMEOUT" -o BatchMode=yes -p "$port" \
+         "$user@$host" "umask 022; cat > '$remote_path/.fullchain.pem.mrm-new' && chmod 644 '$remote_path/.fullchain.pem.mrm-new'" \
+         < "$local_path/fullchain.pem" 2>/dev/null; then
+        ssh -n -o BatchMode=yes -p "$port" "$user@$host" "rm -f '$remote_path/.privkey.pem.mrm-new'" 2>/dev/null
+        log_error "Failed to copy certificate to $host"
+        return 1
+    fi
     if ! ssh -n -o BatchMode=yes -p "$port" "$user@$host" "
-        chmod 644 '$remote_path/fullchain.pem' 2>/dev/null
-        chmod 600 '$remote_path/privkey.pem' 2>/dev/null
+        mv -f '$remote_path/.fullchain.pem.mrm-new' '$remote_path/fullchain.pem' &&
+        mv -f '$remote_path/.privkey.pem.mrm-new' '$remote_path/privkey.pem' &&
+        chmod 644 '$remote_path/fullchain.pem' &&
+        chmod 600 '$remote_path/privkey.pem'
         if [[ -n '$panel' && '$panel' != 'custom' ]]; then
-            cd /opt/$panel 2>/dev/null && docker compose restart 2>/dev/null || \
+            cd /opt/$panel 2>/dev/null && docker compose restart 2>/dev/null || \\
             systemctl restart $panel 2>/dev/null
         fi
     " 2>/dev/null; then
-        log_error "Remote chmod/restart failed on $host"
+        log_error "Remote install/restart failed on $host (backup kept at $backup_path)"
         return 1
     fi
 
-    log_success "Synced $domain to $host"
+    log_success "Synced $domain to $host (previous pair backed up to $backup_path)"
     return 0
 }
 
@@ -2513,7 +2887,7 @@ multi_server_menu() {
     local opt
     while true; do
         local count=0
-        [[ -f "$SERVERS_FILE" ]] && count=$(grep -c . "$SERVERS_FILE" 2>/dev/null || echo 0)
+        count=$(_servers_count)
         ui_header "Multi-Server SSL Sync" "Servers: $count · $SERVERS_FILE"
         ui_menu_item 1 "List servers"
         ui_menu_item 2 "Add server"
@@ -2550,7 +2924,7 @@ _server_menu_items() {
         ui_menu_item "$idx" "$name" "$user@$host:$port"
         __out[$idx]="$name|$host|$port|$user|$path|$panel"
         ((idx++))
-    done < "$SERVERS_FILE"
+    done < <(_read_servers)
     return 0
 }
 
@@ -2590,7 +2964,7 @@ _list_servers() {
         [[ -z "$name" ]] && continue
         ui_table_row "$idx" "$(ui_truncate "$name" 16)" "$(ui_truncate "$host" 22)" "$port" "$user" "$path"
         ((idx++))
-    done < "$SERVERS_FILE"
+    done < <(_read_servers)
 
     pause
 }
@@ -2617,7 +2991,10 @@ _add_server() {
     if ! [[ "$host" =~ ^[A-Za-z0-9._-]+$ ]]; then
         ui_error "Invalid host: $host"; pause; return
     fi
-    if [[ -f "$SERVERS_FILE" ]] && grep -q "^${name}|" "$SERVERS_FILE" 2>/dev/null; then
+    if ! [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        ui_error "Invalid server name (letters, digits, . _ -): $name"; pause; return
+    fi
+    if _server_name_exists "$name"; then
         ui_error "A server named '$name' already exists."; pause; return
     fi
 
@@ -2647,6 +3024,9 @@ _add_server() {
     esac
 
     mkdir -p "$(dirname "$SERVERS_FILE")"
+    if [[ -s "$SERVERS_FILE" && -n "$(tail -c 1 "$SERVERS_FILE" 2>/dev/null)" ]]; then
+        printf '\n' >> "$SERVERS_FILE"
+    fi
     if ! echo "${name}|${host}|${port}|${user}|${path}|${panel_name}" >> "$SERVERS_FILE"; then
         ui_error "Could not write $SERVERS_FILE"; pause; return
     fi
@@ -2683,7 +3063,7 @@ _remove_server() {
     local tmp_file
     tmp_file=$(mktemp /tmp/ssl-manager-XXXXXX.tmp)
     # MRM-046: literal name match (not regex), remove only the first hit
-    awk -F'|' -v n="$remove_name" 'BEGIN{done=0} {if(!done && $1==n){done=1; next} print}' \
+    awk -F'|' -v n="$remove_name" 'BEGIN{done=0} {line=$0; sub(/\r$/, "", line); split(line,f,"|"); gsub(/[[:space:]]/,"",f[1]); if(!done && f[1]==n){done=1; next} print line}' \
         "$SERVERS_FILE" > "$tmp_file"
     mv "$tmp_file" "$SERVERS_FILE"
     chmod 600 "$SERVERS_FILE" 2>/dev/null
@@ -2723,7 +3103,7 @@ _test_all_connections() {
             ui_task_done bad
             ((failed++))
         fi
-    done < "$SERVERS_FILE"
+    done < <(_read_servers)
 
     echo ""
     ui_kv "Reachable" "$success"
@@ -2923,6 +3303,7 @@ backup_certificates() {
     ui_box_end
 
     log_success "Backup created: $final_path"
+    _prune_ssl_backups
     pause
 }
 
@@ -2943,7 +3324,7 @@ setup_auto_renewal() {
         ui_kv_state "Status" off "Not configured"
     fi
     ui_kv "Schedule" "daily at 03:00"
-    ui_kv "Action" "stop web services and port-80 containers › renew › copy certs to panel / node dirs › restore"
+    ui_kv "Action" "DNS-01 renews with services up; HTTP-01 stops web services › renew › copy certs › restore"
     ui_kv "Log" "${SSL_LOG_DIR}/auto-renew.log"
     echo ""
 
@@ -2975,20 +3356,29 @@ recover_stopped_services
 detect_active_panel > /dev/null
 log_info "Auto-renew started (panel: ${PANEL_DIR:-?})"
 
-stop_web_services
-
-# MRM-045: _certbot caps each run at 300s — a hung validation can no
-# longer leave web services stopped forever. The deploy hook marks that
-# at least one certificate actually renewed.
 RENEWED_FLAG=\$(mktemp /tmp/ssl-manager-renewed.XXXXXX)
 rm -f "\$RENEWED_FLAG"
-# Pass 1: HTTP-01 with standalone (web servers + port-80 containers stopped)
-# Pass 2: plain renew — covers DNS-01 certs saved with their own plugin
-_certbot renew --standalone --quiet --deploy-hook "touch \$RENEWED_FLAG" 2>>"$CERTBOT_DEBUG_LOG"
-RC=\$?
-if [[ \$RC -ne 0 ]]; then
-    _certbot renew --quiet --deploy-hook "touch \$RENEWED_FLAG" 2>>"$CERTBOT_DEBUG_LOG"
-    RC=\$?
+RC=0
+# Pass 1: DNS-01 certs renew with services UP — they never need port 80.
+# Pass 2: HTTP-01/standalone certs, with web services stopped only then.
+# MRM-045: _certbot caps each run at 300s; the deploy hook marks a real renewal.
+DNS_CERTS=()
+HTTP_CERTS=()
+for conf in /etc/letsencrypt/renewal/*.conf; do
+    [[ -f "\$conf" ]] || continue
+    cname=\$(basename "\$conf" .conf)
+    auth=\$(_cert_authenticator "\$cname")
+    if _is_dns01_auth "\$auth"; then DNS_CERTS+=("\$cname"); else HTTP_CERTS+=("\$cname"); fi
+done
+for cname in "\${DNS_CERTS[@]}"; do
+    _certbot renew --cert-name "\$cname" --quiet --deploy-hook "touch \$RENEWED_FLAG" 2>>"$CERTBOT_DEBUG_LOG" || RC=\$?
+done
+if [[ \${#HTTP_CERTS[@]} -gt 0 ]]; then
+    stop_web_services
+    for cname in "\${HTTP_CERTS[@]}"; do
+        _certbot renew --cert-name "\$cname" --standalone --quiet --deploy-hook "touch \$RENEWED_FLAG" 2>>"$CERTBOT_DEBUG_LOG" || RC=\$?
+    done
+    restore_services
 fi
 
 # Copy LE certs into panel/node layouts (per-domain dir AND .cer flat)
@@ -2998,7 +3388,6 @@ for dir in /etc/letsencrypt/live/*/; do
     _update_cert_paths "\$domain" >/dev/null 2>&1
 done
 
-restore_services
 # MRM-045: restart panel/node only when something actually renewed —
 # no more nightly outage for nothing.
 if [[ -f "\$RENEWED_FLAG" ]]; then
@@ -3153,10 +3542,14 @@ ssl_menu() {
         mapfile -t certs < <(discover_all_certificates 2>/dev/null)
         if [[ ${#certs[@]} -gt 0 ]]; then
             local min_days=99999 min_dom="" crit=0 c source domain cert_path days status
+            local -A _crit_seen=()
             for c in "${certs[@]}"; do
                 IFS='|' read -r source domain cert_path days status <<< "$c"
                 if [[ "$days" =~ ^-?[0-9]+$ && "$days" -lt "$min_days" ]]; then min_days=$days; min_dom=$domain; fi
-                case "$status" in CRITICAL|EXPIRED|BROKEN) crit=$((crit + 1)) ;; esac
+                case "$status" in
+                    CRITICAL|EXPIRED|BROKEN)
+                        [[ -n "${_crit_seen[$domain]:-}" ]] || { _crit_seen["$domain"]=1; crit=$((crit + 1)); } ;;
+                esac
             done
             if [[ $min_days -le -999 ]]; then
                 ui_kv_state "Certificates" bad "${#certs[@]} found · broken" "$min_dom"

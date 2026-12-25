@@ -73,7 +73,7 @@ theme_get_special_source() {
     local dl_dst="$DATA_DIR/templates/.special.pristine.html"
     mkdir -p "$(dirname "$dl_dst")" 2>/dev/null || true
     local ver
-    ver="$(get_mrm_version 2>/dev/null || cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.27")"
+    ver="$(get_mrm_version 2>/dev/null || cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.28")"
     local dl_url="https://raw.githubusercontent.com/Mohammad1724/mrm-manager-pasarguard/v${ver}/templates/subscription/index.html"
     if theme_download_template "$dl_url" "$dl_dst" special; then
         printf '%s\n' "$dl_dst"
@@ -104,7 +104,7 @@ theme_get_classic_source() {
     local dl_dst="$DATA_DIR/templates/.classic.pristine.html"
     mkdir -p "$(dirname "$dl_dst")" 2>/dev/null || true
     local ver
-    ver="$(get_mrm_version 2>/dev/null || cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.27")"
+    ver="$(get_mrm_version 2>/dev/null || cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.28")"
     local dl_url="https://raw.githubusercontent.com/Mohammad1724/mrm-manager-pasarguard/v${ver}/templates/subscription-classic/index.html"
     if theme_download_template "$dl_url" "$dl_dst" classic; then
         printf '%s\n' "$dl_dst"
@@ -489,18 +489,14 @@ PY
 
 theme_apply_env() {
     local TPL_REL="${1:-subscription/index.html}"
-    [ -f "$PANEL_ENV" ] || touch "$PANEL_ENV" 2>/dev/null || return 1
-    sed -i '/CUSTOM_TEMPLATES_DIRECTORY/d' "$PANEL_ENV" || return 1
-    sed -i '/SUBSCRIPTION_PAGE_TEMPLATE/d' "$PANEL_ENV" || return 1
-    echo "CUSTOM_TEMPLATES_DIRECTORY=\"$DATA_DIR/templates/\"" >> "$PANEL_ENV" || return 1
-    echo "SUBSCRIPTION_PAGE_TEMPLATE=\"$TPL_REL\"" >> "$PANEL_ENV" || return 1
+    mrm_env_set "$PANEL_ENV" CUSTOM_TEMPLATES_DIRECTORY "\"$DATA_DIR/templates/\"" || return 1
+    mrm_env_set "$PANEL_ENV" SUBSCRIPTION_PAGE_TEMPLATE "\"$TPL_REL\"" || return 1
     return 0
 }
 
 theme_clear_env() {
     if [ -f "$PANEL_ENV" ]; then
-        sed -i '/CUSTOM_TEMPLATES_DIRECTORY/d' "$PANEL_ENV" || return 1
-        sed -i '/SUBSCRIPTION_PAGE_TEMPLATE/d' "$PANEL_ENV" || return 1
+        mrm_env_unset "$PANEL_ENV" CUSTOM_TEMPLATES_DIRECTORY SUBSCRIPTION_PAGE_TEMPLATE || return 1
     fi
     return 0
 }
@@ -603,7 +599,10 @@ install_theme_wizard() {
     # 1. Backup old file
     ui_step 1 3 "Preparing sources"
     if [ -s "$TEMPLATE_FILE" ]; then
-        cp "$TEMPLATE_FILE" "$OLD_FILE"
+        if ! cp "$TEMPLATE_FILE" "$OLD_FILE" || [ ! -s "$OLD_FILE" ]; then
+            ui_error "Could not back up the current template — aborting"
+            rm -rf "$TMP_DIR"; pause; return
+        fi
         ui_success "Current template backed up (brand and settings are kept)"
     else
         : > "$OLD_FILE"

@@ -1507,7 +1507,7 @@ if ! grep -q 'fuser -k' "$PROJECT_DIR/manager/ssl.sh" && \
    grep -q 'flock -n 9' "$PROJECT_DIR/manager/ssl.sh" && \
    grep -q '_atomic_copy_pair' "$PROJECT_DIR/manager/ssl.sh" && \
    grep -q 'domain.cer.key' "$PROJECT_DIR/manager/ssl.sh" && \
-   grep -q 'will be SKIPPED' "$PROJECT_DIR/manager/ssl.sh"; then
+   grep -q 'can be SKIPPED' "$PROJECT_DIR/manager/ssl.sh"; then
     pass "ssl.sh: no unknown-listener kill, state recovery, private backups, sync stdin, cron lock"
 else
     fail "ssl.sh: an MRM-045 critical fix is missing"

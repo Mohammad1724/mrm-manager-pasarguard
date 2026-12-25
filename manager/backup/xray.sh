@@ -82,16 +82,23 @@ mrm_ensure_xray_core() {
             _xlog "Trying geo mirror: $MIRROR"
             local CURL_ERR
             CURL_ERR="$(mktemp /tmp/geo_err.XXXXXX)"
-            curl -fsSL --connect-timeout 20 --max-time 120 "$MIRROR/geoip.dat" -o "$ASSETS_DIR/geoip.dat" 2>"$CURL_ERR" || true
-            curl -fsSL --connect-timeout 20 --max-time 120 "$MIRROR/geosite.dat" -o "$ASSETS_DIR/geosite.dat" 2>>"$CURL_ERR" || true
-            if [ -s "$ASSETS_DIR/geoip.dat" ] && [ -s "$ASSETS_DIR/geosite.dat" ]; then
+            # Download to temp files: a failed mirror must never delete
+            # or truncate an existing healthy geo file.
+            local GEO_TMP_IP GEO_TMP_SITE
+            GEO_TMP_IP="$(mktemp "$ASSETS_DIR/.geoip.XXXXXX")"
+            GEO_TMP_SITE="$(mktemp "$ASSETS_DIR/.geosite.XXXXXX")"
+            curl -fsSL --connect-timeout 20 --max-time 120 "$MIRROR/geoip.dat" -o "$GEO_TMP_IP" 2>"$CURL_ERR" || true
+            curl -fsSL --connect-timeout 20 --max-time 120 "$MIRROR/geosite.dat" -o "$GEO_TMP_SITE" 2>>"$CURL_ERR" || true
+            if [ -s "$GEO_TMP_IP" ] && [ -s "$GEO_TMP_SITE" ]; then
+                mv -f "$GEO_TMP_IP" "$ASSETS_DIR/geoip.dat"
+                mv -f "$GEO_TMP_SITE" "$ASSETS_DIR/geosite.dat"
                 GEO_OK=true
                 _xok "Geo files downloaded from mirror"
             else
                 if [ "$VERBOSE" = true ] && [ -s "$CURL_ERR" ]; then
                     _xlog "Mirror failed: $(head -1 "$CURL_ERR")"
                 fi
-                rm -f "$ASSETS_DIR/geoip.dat" "$ASSETS_DIR/geosite.dat" 2>/dev/null
+                rm -f "$GEO_TMP_IP" "$GEO_TMP_SITE" 2>/dev/null
             fi
             rm -f "$CURL_ERR"
         done

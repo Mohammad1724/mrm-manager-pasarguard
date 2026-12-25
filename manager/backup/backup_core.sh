@@ -3,7 +3,7 @@
 # Main backup logic: export DB, backup files, create archive, send to Telegram
 
 # ==========================================
-# Backup v1.5.27
+# Backup v1.5.28
 # ==========================================
 do_backup() {
     local MODE="${1:-manual}"
