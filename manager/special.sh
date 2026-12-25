@@ -375,7 +375,11 @@ EOF
     if [ ! -f "$INTEGRATE" ]; then
         ui_error "integrate-dashboard.sh missing — cannot continue"; special_pause; exit 1
     fi
-    MRM_ROOT="$SPECIAL_DIR" PASARGUARD_ROOT="${PANEL_DIR:-/opt/pasarguard}" bash "$INTEGRATE"
+    # MRM-049: never claim "active" when the injection failed
+    if ! MRM_ROOT="$SPECIAL_DIR" PASARGUARD_ROOT="${PANEL_DIR:-/opt/pasarguard}" bash "$INTEGRATE"; then
+        ui_error "Dashboard integration failed — MRM Special is NOT active"
+        special_pause; return 1
+    fi
 
     # 4) systemd self-healing watchers
     ui_step 4 4 "Watchers"

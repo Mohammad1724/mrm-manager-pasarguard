@@ -1,5 +1,5 @@
 #!/bin/bash
-# MRM Manager v1.5.21
+# MRM Manager v1.5.22
 # domain_separator.sh — separate panel and subscription domains via nginx
 
 # ─── Shared libraries ────────────────────────────────────────────────────────
@@ -121,7 +121,7 @@ ensure_le_cert() {
         fi
     fi
 
-    certbot certonly --standalone --non-interactive --agree-tos --email "$email" --preferred-challenges http -d "$dom"
+    timeout 300 certbot certonly --standalone --non-interactive --agree-tos --email "$email" --preferred-challenges http -d "$dom"
 }
 
 setup_domain_separation() {

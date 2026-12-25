@@ -2286,8 +2286,8 @@ fi
 if grep -q 'Aborting\|nothing was installed' "$INSTALLER" 2>/dev/null; then
     : # either wording is fine; the rollback guard below is the real check
 fi
-if grep -q '\.previous' "$INSTALLER" && grep -q 'rm -rf \$INSTALL_DIR && mv' "$INSTALLER"; then
-    pass "rollback copy and its restore command are still documented"
+if grep -q '\.previous' "$INSTALLER" && grep -q 'Previous version restored automatically' "$INSTALLER"; then
+    pass "automatic rollback on failed install (MRM-049)"
 else
     fail "rollback guidance was lost"
 fi

@@ -136,6 +136,17 @@ mrm_ensure_xray_core() {
                 local ZIP_SIZE
                 ZIP_SIZE="$(stat -c%s "$TMPZ" 2>/dev/null || echo 0)"
                 _xlog "Downloaded: $(( ZIP_SIZE / 1024 ))KB"
+                # MRM-049: verify against the official .dgst (via the same
+                # mirror) before extracting anything as root
+                local DGST EXPECTED_SHA ACTUAL_SHA
+                DGST="$(curl -fsSL --connect-timeout 15 --max-time 60 "${MIRROR_URL}.dgst" 2>/dev/null || true)"
+                EXPECTED_SHA="$(printf '%s' "$DGST" | grep -oiE 'SHA256[^0-9a-f]*[0-9a-f]{64}' | grep -oiE '[0-9a-f]{64}' | head -1)"
+                ACTUAL_SHA="$(sha256sum "$TMPZ" 2>/dev/null | awk '{print $1}')"
+                if [ -n "$EXPECTED_SHA" ] && [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+                    _xerr "Checksum mismatch from this mirror — rejecting download"
+                    continue
+                fi
+                [ -z "$EXPECTED_SHA" ] && _xlog "WARNING: could not fetch official digest; proceeding unverified"
                 if unzip -o "$TMPZ" -d "$XRAY_DIR" >/dev/null 2>/dev/null; then
                     chmod +x "$XRAY_DIR/xray" 2>/dev/null
                     if [ -x "$XRAY_BIN" ] && "$XRAY_BIN" -version >/dev/null 2>&1; then

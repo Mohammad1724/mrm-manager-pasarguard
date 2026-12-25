@@ -4,7 +4,7 @@
 # Every menu, prompt, message, table and report in MRM Manager is rendered
 # through the helpers in this file, so the whole tool has ONE visual language:
 #
-#   ┌─ MRM Manager ─────────────────────────────────────────── v1.5.21 ┐
+#   ┌─ MRM Manager ─────────────────────────────────────────── v1.5.22 ┐
 #   │ SSL Certificates                                                 │
 #   │ Panel: pasarguard · Certs: /var/lib/pasarguard/certs             │
 #   └──────────────────────────────────────────────────────────────────┘
@@ -293,7 +293,7 @@ ui_version() {
     if [ -z "$V" ] && [ -s /opt/mrm-manager/VERSION ]; then
         V="$(head -1 /opt/mrm-manager/VERSION 2>/dev/null)"
     fi
-    echo "${V:-1.5.21}"
+    echo "${V:-1.5.22}"
 }
 
 # ─── Screen & header ────────────────────────────────────────────────────────
@@ -551,7 +551,12 @@ _ui_prompt() {
 ui_ask() {
     local __VAR="$1" __INPUT
     _ui_prompt "$2" "${3:-}"
-    IFS= read -r __INPUT || __INPUT=""
+    if ! IFS= read -r __INPUT && [ -z "$__INPUT" ]; then
+        # MRM-049: EOF (SSH dropped / stdin closed) must end the menu,
+        # not loop "Invalid option" forever.
+        echo ""
+        exit 0
+    fi
     [ -z "$__INPUT" ] && __INPUT="${3:-}"
     printf -v "$__VAR" '%s' "$__INPUT"
 }
@@ -576,7 +581,9 @@ ui_confirm() {
         *)   HINT="y/N"; DEF="n" ;;
     esac
     printf '%s%b%s%b %b%s%b %b[%s]%b ' "$UI_PAD" "$UI_C_ACCENT$BOLD" "$UI_G_PROMPT" "$NC" "$UI_C_TEXT" "$Q" "$NC" "$UI_C_MUTED" "$HINT" "$NC"
-    IFS= read -r ANS || ANS=""
+    if ! IFS= read -r ANS && [ -z "$ANS" ]; then
+        return 1  # MRM-049: EOF is never a "yes"
+    fi
     [ -z "$ANS" ] && ANS="$DEF"
     [[ "$ANS" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]
 }

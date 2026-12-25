@@ -140,6 +140,11 @@ do_restore() {
             rm -rf "$SAFETY_DIR"
         else
             ui_spinner_stop
+            ui_error "Safety backup failed — restore aborted, nothing was changed."
+            log_backup "ERROR" "Restore aborted: safety backup failed"
+            rm -rf "$TEMP_BASE" 2>/dev/null
+            ui_pause
+            return 1
             ui_warning "Safety backup failed — raw files kept for manual recovery:"
             if [ -f "$SAFETY_DIR/current_db_backup" ]; then
                 local KEEP_DB
@@ -206,7 +211,7 @@ do_restore() {
             fi
         fi
 
-        chmod -R 755 "$DATA_DIR" 2>/dev/null || true
+        chmod 755 "$DATA_DIR" 2>/dev/null || true  # MRM-049: never world-read private keys
         chown -R 1000:1000 "$DATA_DIR" 2>/dev/null || true
         ui_spinner_stop
         ui_success "Files restored"
@@ -302,7 +307,7 @@ do_restore() {
         fi
 
         # Fix perms
-        chmod -R 755 "$DATA_DIR" 2>/dev/null || true
+        chmod 755 "$DATA_DIR" 2>/dev/null || true  # MRM-049: never world-read private keys
         chown -R 1000:1000 "$DATA_DIR" 2>/dev/null || true
 
         ui_spinner_stop

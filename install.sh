@@ -7,7 +7,7 @@ INSTALL_DIR="/opt/mrm-manager"
 # verified against checksums.txt (integrity). install.sh itself is bootstrapped
 # via the README curl command and therefore cannot self-verify.
 REPO_BASE_URL="https://raw.githubusercontent.com/Mohammad1724/mrm-manager-pasarguard"
-REPO_REF="v1.5.21"
+REPO_REF="v1.5.22"
 MANAGER_REPO_URL="$REPO_BASE_URL/$REPO_REF"
 VERSION_REGISTRY_URL="$MANAGER_REPO_URL/versions.conf"
 CHECKSUMS_URL="$MANAGER_REPO_URL/checksums.txt"
@@ -257,7 +257,7 @@ rm -f "$VERSION_REGISTRY_FILE"
 
 # Fallback only if the registry answered but carried no version
 if [ -z "$MRM_VERSION" ]; then
-    MRM_VERSION="1.5.21"
+    MRM_VERSION="1.5.22"
     ui_warning "versions.conf answered without MRM_VERSION — assuming ${MRM_VERSION}"
 fi
 
@@ -406,10 +406,11 @@ if [ "$FAIL_COUNT" -eq "$GROUP_FAIL" ]; then ui_task_done ok "${OK_COUNT} files 
 if [ "$FAIL_COUNT" -gt 0 ]; then
     echo ""
     ui_error "Install failed: ${FAIL_COUNT} file(s) missing or corrupt."
-    ui_note "Nothing from the failed batch was installed (bad files removed)."
-    if [ -d "${INSTALL_DIR}.previous" ]; then
-        ui_note "The previous version is intact at ${INSTALL_DIR}.previous — restore with:"
-        ui_note "  rm -rf $INSTALL_DIR && mv ${INSTALL_DIR}.previous $INSTALL_DIR"
+    # MRM-049: roll back automatically — never leave a half-mixed install
+    if [ "$HAD_PREVIOUS" -eq 1 ] && [ -d "${INSTALL_DIR}.previous" ]; then
+        rm -rf "$INSTALL_DIR" && mv "${INSTALL_DIR}.previous" "$INSTALL_DIR" \
+            && ui_success "Previous version restored automatically" \
+            || ui_error "Rollback failed — previous version is at ${INSTALL_DIR}.previous"
     fi
     exit 1
 fi
@@ -476,7 +477,7 @@ cat > /usr/local/bin/mrm << 'EOF'
 #!/bin/bash
 if [[ "$1" == "--version" || "$1" == "-v" ]]; then
     [ -r /opt/mrm-manager/versions.conf ] && source /opt/mrm-manager/versions.conf
-    echo "MRM Manager ${MRM_VERSION:-$(cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.21")}"
+    echo "MRM Manager ${MRM_VERSION:-$(cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.22")}"
     exit 0
 fi
 exec bash /opt/mrm-manager/main.sh "$@"

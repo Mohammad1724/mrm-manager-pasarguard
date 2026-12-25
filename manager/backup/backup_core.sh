@@ -3,7 +3,7 @@
 # Main backup logic: export DB, backup files, create archive, send to Telegram
 
 # ==========================================
-# Backup v1.5.21
+# Backup v1.5.22
 # ==========================================
 do_backup() {
     local MODE="${1:-manual}"
@@ -411,10 +411,20 @@ Check: SQLite lives inside the panel container in PasarGuard v5." >/dev/null 2>&
         fi
     fi
 
-    # 10. Rotate old backups - keep last 7
-    ls -t "$BACKUP_DIR"/*.tar.gz 2>/dev/null | tail -n +8 | xargs rm -f 2>/dev/null || true
+    # 10. Rotate old backups - keep last 7 (MRM-049: never rotate away
+    # pre_restore safety backups, and never rotate after a DB-less backup —
+    # repeated failures must not eat the last good backups)
+    if [ "$DB_SUCCESS" != false ]; then
+        ls -t "$BACKUP_DIR"/MRM-*.tar.gz 2>/dev/null | tail -n +8 | xargs rm -f 2>/dev/null || true
+    else
+        log_backup "WARNING" "Rotation skipped: backup has no database"
+    fi
 
-    log_backup "SUCCESS" "v${BACKUP_VERSION} backup completed: $(basename "$ARCHIVE_PATH") ($FINAL_SIZE)"
+    if [ "$DB_SUCCESS" = false ]; then
+        log_backup "ERROR" "v${BACKUP_VERSION} backup INCOMPLETE (no database): $(basename "$ARCHIVE_PATH") ($FINAL_SIZE)"
+    else
+        log_backup "SUCCESS" "v${BACKUP_VERSION} backup completed: $(basename "$ARCHIVE_PATH") ($FINAL_SIZE)"
+    fi
     log_backup "INFO" "========== Backup v${BACKUP_VERSION} finished =========="
 
     if [ "$MODE" != "auto" ]; then

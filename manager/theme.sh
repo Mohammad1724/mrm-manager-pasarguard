@@ -49,7 +49,7 @@ theme_get_special_source() {
     local dl_dst="$DATA_DIR/templates/.special.pristine.html"
     mkdir -p "$(dirname "$dl_dst")" 2>/dev/null || true
     local ver
-    ver="$(get_mrm_version 2>/dev/null || cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.21")"
+    ver="$(get_mrm_version 2>/dev/null || cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.22")"
     local dl_url="https://raw.githubusercontent.com/Mohammad1724/mrm-manager-pasarguard/v${ver}/templates/subscription/index.html"
     if curl -sL -f -o "$dl_dst" "$dl_url" 2>/dev/null && [ -s "$dl_dst" ] && ! grep -q "guideBanner" "$dl_dst" 2>/dev/null; then
         printf '%s\n' "$dl_dst"
@@ -80,7 +80,7 @@ theme_get_classic_source() {
     local dl_dst="$DATA_DIR/templates/.classic.pristine.html"
     mkdir -p "$(dirname "$dl_dst")" 2>/dev/null || true
     local ver
-    ver="$(get_mrm_version 2>/dev/null || cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.21")"
+    ver="$(get_mrm_version 2>/dev/null || cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.22")"
     local dl_url="https://raw.githubusercontent.com/Mohammad1724/mrm-manager-pasarguard/v${ver}/templates/subscription-classic/index.html"
     if curl -sL -f -o "$dl_dst" "$dl_url" 2>/dev/null && [ -s "$dl_dst" ] && grep -q "guideBanner" "$dl_dst" 2>/dev/null; then
         printf '%s\n' "$dl_dst"
@@ -205,8 +205,12 @@ theme_set_template() {
     # Deploy to BOTH candidate served paths on the host so whichever path PasarGuard reads is updated
     local served_sub="$DATA_DIR/templates/subscription/index.html"
     local served_classic="$DATA_DIR/templates/subscription-classic/index.html"
-    cp -f "$target_src" "$served_sub" 2>/dev/null || true
-    cp -f "$target_src" "$served_classic" 2>/dev/null || true
+    # MRM-049: a failed copy must not end in "Template switched"
+    if ! cp -f "$target_src" "$served_sub" 2>/dev/null || ! cp -f "$target_src" "$served_classic" 2>/dev/null; then
+        theme_write_template_status failed "$key" "Could not copy template files"
+        ui_error "Could not copy template files — template NOT switched"
+        return 1
+    fi
 
     # Inject runtime into served templates so panel customizations apply dynamically
     local r_js="/opt/mrm-manager/plugin/mrm-runtime.js"
@@ -229,7 +233,11 @@ PY
         done
     fi
 
-    theme_apply_env "$rel" || true
+    if ! theme_apply_env "$rel"; then
+        theme_write_template_status failed "$key" "Could not update panel .env"
+        ui_error "Could not update panel .env — template NOT switched"
+        return 1
+    fi
 
     # Hot-inject into running Docker container across ALL possible paths (both subscription & subscription-classic)
     if command -v docker >/dev/null 2>&1; then
@@ -255,7 +263,9 @@ PY
         done
     fi
 
-    theme_restart_panel || true
+    if ! theme_restart_panel; then
+        ui_warning "Template files updated, but the panel did not restart — restart it to apply."
+    fi
     theme_write_template_status success "$key" "Template switched to $key"
     ui_success "Active template: $(theme_template_display_name "$key") ($rel)"
     return 0
