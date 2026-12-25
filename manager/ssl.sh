@@ -1191,7 +1191,11 @@ _find_renewal_name_for_domain() {
     return 1
 }
 
-# Saved Let's Encrypt email (first one found), else interactive prompt
+# Saved Let's Encrypt email (first one found), else interactive prompt.
+# MRM-044: this runs inside $(...) — the prompt MUST go to stderr, or it is
+# captured into the result variable: the user sees nothing, `read` waits
+# forever (with web services already stopped), and even a typed email comes
+# back prefixed with the prompt text and fails validation.
 _get_reissue_email() {
     local saved
     saved=$(grep -hE '^[[:space:]]*email[[:space:]]*=' /etc/letsencrypt/renewal/*.conf 2>/dev/null | head -1 | cut -d= -f2 | tr -d ' "')
@@ -1199,8 +1203,18 @@ _get_reissue_email() {
         printf '%s\n' "$saved"
         return 0
     fi
-    ui_ask saved "No saved Let's Encrypt email found — email"
+    ui_ask saved "No saved Let's Encrypt email found — email" >&2
     sanitize_input "$saved"
+}
+
+# MRM-044: certbot with a hard ceiling — a hung validation must never leave
+# web services stopped indefinitely. 300s is far above a normal HTTP-01 run.
+_certbot() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 300 certbot "$@"
+    else
+        certbot "$@"
+    fi
 }
 
 # Copy an LE cert (from live_dir) into a per-domain panel/node dest dir
@@ -1316,6 +1330,17 @@ _renew_le_certificates() {
         echo ""
     fi
 
+    # MRM-044: resolve the reissue email BEFORE stopping web services —
+    # never ask the user anything while the server is down.
+    local reissue_email=""
+    if [[ ${#missing_profile[@]} -gt 0 || ${#broken_profile[@]} -gt 0 ]]; then
+        reissue_email=$(_get_reissue_email)
+        if ! validate_email "${reissue_email:-}"; then
+            ui_error "Invalid email — renewal cancelled, services were not stopped."
+            return 1
+        fi
+    fi
+
     ui_step 1 3 "Stopping web services"
     stop_web_services
 
@@ -1329,7 +1354,6 @@ _renew_le_certificates() {
 
     local renewed=0 failed=0 rc=0
     local tmp_out auth renew_name san_covered
-    local reissue_email=""
     local recovery=0 bconf bbackup
     tmp_out=$(mktemp /tmp/ssl-manager-cb.XXXXXX)
 
@@ -1345,9 +1369,9 @@ _renew_le_certificates() {
 
         rc=0
         if [[ "$auth" == dns-* ]]; then
-            certbot renew --cert-name "$renew_name" --non-interactive >"$tmp_out" 2>&1 || rc=$?
+            _certbot renew --cert-name "$renew_name" --non-interactive >"$tmp_out" 2>&1 || rc=$?
         else
-            certbot renew --cert-name "$renew_name" --standalone --non-interactive >"$tmp_out" 2>&1 || rc=$?
+            _certbot renew --cert-name "$renew_name" --standalone --non-interactive >"$tmp_out" 2>&1 || rc=$?
         fi
 
         # MRM-041: cert files exist but certbot has no renewal profile for
@@ -1385,13 +1409,13 @@ _renew_le_certificates() {
                 auth=$(_cert_authenticator "$renew_name")
                 rc=0
                 if [[ "$auth" == dns-* ]]; then
-                    certbot renew --cert-name "$renew_name" --non-interactive >"$tmp_out" 2>&1 || rc=$?
+                    _certbot renew --cert-name "$renew_name" --non-interactive >"$tmp_out" 2>&1 || rc=$?
                 else
-                    certbot renew --cert-name "$renew_name" --standalone --non-interactive >"$tmp_out" 2>&1 || rc=$?
+                    _certbot renew --cert-name "$renew_name" --standalone --non-interactive >"$tmp_out" 2>&1 || rc=$?
                 fi
             else
                 ui_task_note "renewal profile missing — requesting a fresh certificate"
-                reissue_email=$(_get_reissue_email)
+                [[ -n "$reissue_email" ]] || reissue_email=$(_get_reissue_email)
                 if ! validate_email "${reissue_email:-}"; then
                     ui_error "Invalid email — cannot reissue $domain"
                     rc=1
@@ -1400,7 +1424,7 @@ _renew_le_certificates() {
                     rc=1
                 else
                     rc=0
-                    certbot certonly --standalone \
+                    _certbot certonly --standalone \
                         --non-interactive --agree-tos \
                         --email "$reissue_email" \
                         --preferred-challenges http \
@@ -1529,7 +1553,7 @@ _request_new_certificates() {
         ui_task "Requesting $domain"
 
         rc=0
-        certbot certonly --standalone \
+        _certbot certonly --standalone \
             --non-interactive --agree-tos \
             --email "$email" \
             --preferred-challenges http \

@@ -1488,6 +1488,16 @@ else
     fail "ssl.sh: log_message writes to a missing log directory"
 fi
 
+# 13.4b: reissue email prompt goes to stderr, resolved before services stop (MRM-044)
+if grep -q 'ui_ask saved "No saved Let' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'email" >&2' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'never ask the user anything while the server is down' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'timeout 300 certbot' "$PROJECT_DIR/manager/ssl.sh"; then
+    pass "ssl.sh: reissue prompt visible, asked before stopping services, certbot capped"
+else
+    fail "ssl.sh: reissue prompt can hang invisibly with services stopped (MRM-044)"
+fi
+
 # 13.5: monitor.sh is role-aware (node-only servers are judged by the node, not a missing panel)
 if grep -q '^get_service_role()' "$PROJECT_DIR/manager/monitor.sh" && \
    grep -q '^get_node_status()' "$PROJECT_DIR/manager/monitor.sh" && \
