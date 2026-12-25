@@ -1514,6 +1514,20 @@ else
     fail "ssl.sh: an MRM-045 critical fix is missing"
 fi
 
+# 13.4d: SSL important fixes (MRM-046)
+if grep -q 'renewed_domains' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'never prompt' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'Backup of stale live dir failed' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'Invalid SSH port' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'literal name match' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'node-certs' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'interactive terminal' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'has AAAA' "$PROJECT_DIR/manager/ssl.sh"; then
+    pass "ssl.sh: sync-only-renewed, validated servers, honest backup/menu, AAAA pre-check"
+else
+    fail "ssl.sh: an MRM-046 important fix is missing"
+fi
+
 # 13.5: monitor.sh is role-aware (node-only servers are judged by the node, not a missing panel)
 if grep -q '^get_service_role()' "$PROJECT_DIR/manager/monitor.sh" && \
    grep -q '^get_node_status()' "$PROJECT_DIR/manager/monitor.sh" && \

@@ -272,6 +272,9 @@ validate_ip() {
     # Check each octet
     IFS='.' read -ra octets <<< "$ip"
     for octet in "${octets[@]}"; do
+        # MRM-046: reject leading zeros (08/09 break bash arithmetic and
+        # some resolvers read them as octal)
+        [[ "$octet" =~ ^0[0-9]+$ ]] && return 1
         [[ "$octet" -gt 255 ]] && return 1
     done
     
@@ -1117,6 +1120,12 @@ show_certificate_expiry() {
 # ─── Renew Expiring Certificates ───────────────────────────────────────
 
 renew_expiring_certificates() {
+    # MRM-046: one renewal at a time (manual vs cron vs second terminal)
+    exec 8>/var/lock/mrm-ssl-auto-renew.lock
+    if ! flock -n 8; then
+        ui_error "Another SSL renewal is already running — wait for it to finish."
+        pause; return 1
+    fi
     ui_header "Renew Expiring Certificates"
     init_logging
     detect_active_panel > /dev/null
@@ -1302,12 +1311,7 @@ _copy_le_cert_to_dest() {
     [[ -n "$dest_base" ]] || return 1
     dest="$dest_base/$domain"
     [[ -d "$dest" ]] || return 1
-    [[ -f "$le_dir/fullchain.pem" && -f "$le_dir/privkey.pem" ]] || return 1
-    cp -L "$le_dir/fullchain.pem" "$dest/" 2>/dev/null || return 1
-    cp -L "$le_dir/privkey.pem" "$dest/" 2>/dev/null || return 1
-    chmod 644 "$dest/fullchain.pem" 2>/dev/null
-    chmod 600 "$dest/privkey.pem" 2>/dev/null
-    return 0
+    _atomic_copy_pair "$le_dir" "$dest"
 }
 
 # MRM-042: certbot refuses to issue a cert when a stale live/ directory
@@ -1325,7 +1329,13 @@ _stale_live_cleanup() {
         log_error "Cannot create backup dir: $backup"
         return 1
     fi
-    cp -Lr "$live" "$backup/" 2>/dev/null
+    # MRM-046: never delete the old cert unless the backup really landed
+    if ! cp -Lr "$live" "$backup/" 2>/dev/null || [[ ! -f "$backup/$domain/fullchain.pem" ]]; then
+        log_error "Backup of stale live dir failed for $domain — keeping the old certificate"
+        ui_error "Could not back up the old certificate for $domain — reissue skipped, nothing deleted."
+        return 1
+    fi
+    chmod 700 "$backup" 2>/dev/null
     if [[ -d "/etc/letsencrypt/archive/$domain" ]]; then
         cp -a "/etc/letsencrypt/archive/$domain" "$backup/" 2>/dev/null
     fi
@@ -1364,6 +1374,9 @@ _renew_le_certificates() {
     local domain srv4
     local -a a_recs=()
     srv4=$(get_server_ipv4 2>/dev/null || true)
+    local srv6
+    srv6=$(get_server_ipv6 2>/dev/null || true)
+    local -a aaaa_recs=()
     for domain in "${domains[@]}"; do
         a_recs=()
         mapfile -t a_recs < <(get_domain_ipv4 "$domain")
@@ -1371,6 +1384,18 @@ _renew_le_certificates() {
             dns_bad+=("$domain — no A record found")
         elif [[ -n "$srv4" ]] && ! all_records_match_server "$srv4" "${a_recs[@]}"; then
             dns_bad+=("$domain — A: ${a_recs[*]} but this server is $srv4")
+        fi
+        # MRM-046: Let's Encrypt prefers IPv6 — a wrong AAAA fails renewal
+        # even when A is correct. Warn (skip prompt covers it) instead of
+        # failing silently after services are stopped.
+        aaaa_recs=()
+        mapfile -t aaaa_recs < <(get_domain_ipv6 "$domain")
+        if [[ ${#aaaa_recs[@]} -gt 0 ]]; then
+            if [[ -z "$srv6" ]]; then
+                dns_bad+=("$domain — has AAAA (${aaaa_recs[*]}) but no public IPv6 detected here")
+            elif ! all_records_match_server "$srv6" "${aaaa_recs[@]}"; then
+                dns_bad+=("$domain — AAAA: ${aaaa_recs[*]} but this server is $srv6")
+            fi
         fi
     done
     if [[ ${#dns_bad[@]} -gt 0 ]]; then
@@ -1451,6 +1476,7 @@ _renew_le_certificates() {
     ui_step 2 3 "Renewing certificates"
 
     local renewed=0 failed=0 rc=0
+    local -a renewed_domains=()
     local tmp_out auth renew_name san_covered
     local recovery=0 bconf bbackup
     tmp_out=$(mktemp /tmp/ssl-manager-cb.XXXXXX)
@@ -1513,7 +1539,11 @@ _renew_le_certificates() {
                 fi
             else
                 ui_task_note "renewal profile missing — requesting a fresh certificate"
-                [[ -n "$reissue_email" ]] || reissue_email=$(_get_reissue_email)
+                # MRM-046: services are already stopped here — never prompt.
+                # Only a saved email may be used at this point.
+                if [[ -z "$reissue_email" ]]; then
+                    reissue_email=$(grep -hE '^[[:space:]]*email[[:space:]]*=' /etc/letsencrypt/renewal/*.conf 2>/dev/null | head -1 | cut -d= -f2 | tr -d ' "')
+                fi
                 if ! validate_email "${reissue_email:-}"; then
                     ui_error "Invalid email — cannot reissue $domain"
                     rc=1
@@ -1544,6 +1574,7 @@ _renew_le_certificates() {
                 _update_cert_paths "$domain"
             fi
             renewed=$((renewed + 1))
+            renewed_domains+=("$domain")
         else
             ui_task_done bad "$domain failed"
             log_error "Failed to renew: $domain"
@@ -1570,7 +1601,11 @@ _renew_le_certificates() {
     ui_box_line "Failed" "$failed"
     ui_box_end
 
-    _offer_sync "${domains[@]}"
+    # MRM-046: sync only what actually renewed — never push an expired
+    # cert onto healthy remote servers.
+    if [[ ${#renewed_domains[@]} -gt 0 ]]; then
+        _offer_sync "${renewed_domains[@]}"
+    fi
 
     return 0
 }
@@ -2031,12 +2066,8 @@ _process_panel() {
     target_dir="$target_dir/$domain"
     mkdir -p "$target_dir" || { ui_error "Cannot create $target_dir"; return 1; }
     
-    if cp -L "$le_path/fullchain.pem" "$target_dir/" && \
-       cp -L "$le_path/privkey.pem" "$target_dir/"; then
-        
-        chmod 644 "$target_dir/fullchain.pem"
-        chmod 600 "$target_dir/privkey.pem"
-        
+    if _atomic_copy_pair "$le_path" "$target_dir"; then
+
         # Update .env
         if [[ -f "$PANEL_ENV" ]] || touch "$PANEL_ENV" 2>/dev/null; then
             sed -i '/UVICORN_SSL_CERTFILE/d' "$PANEL_ENV"
@@ -2047,7 +2078,9 @@ _process_panel() {
         
         # FIX: recreate the container — env_file changes only apply on
         # container creation; `restart` reuses the old config (MRM-031)
-        recreate_service "panel"
+        if ! recreate_service "panel"; then
+            ui_warning "Certificate installed, but the panel did not restart — restart it manually to load the new cert."
+        fi
 
         ui_success "Panel SSL configured"
         ui_kv "Certificate" "$target_dir/fullchain.pem"
@@ -2091,12 +2124,8 @@ _process_node() {
     target_dir="$target_dir/$domain"
     mkdir -p "$target_dir" || { ui_error "Cannot create $target_dir"; return 1; }
     
-    if cp -L "$le_path/fullchain.pem" "$target_dir/" && \
-       cp -L "$le_path/privkey.pem" "$target_dir/"; then
-        
-        chmod 644 "$target_dir/fullchain.pem"
-        chmod 600 "$target_dir/privkey.pem"
-        
+    if _atomic_copy_pair "$le_path" "$target_dir"; then
+
         # Update .env
         if [[ -f "$NODE_ENV" ]]; then
             sed -i '/SSL_CERT_FILE/d' "$NODE_ENV"
@@ -2104,7 +2133,9 @@ _process_node() {
             echo "SSL_CERT_FILE = \"$target_dir/fullchain.pem\"" >> "$NODE_ENV"
             echo "SSL_KEY_FILE = \"$target_dir/privkey.pem\"" >> "$NODE_ENV"
             # FIX: recreate the container — env_file changes need a new container (MRM-031)
-            recreate_service "node"
+            if ! recreate_service "node"; then
+                ui_warning "Certificate installed, but the node did not restart — restart it manually to load the new cert."
+            fi
         else
             ui_warning "Node .env not found — set SSL_CERT_FILE / SSL_KEY_FILE manually"
         fi
@@ -2332,9 +2363,22 @@ _add_server() {
 
     ui_ask port "SSH port" "22"
     port="${port:-22}"
+    # MRM-046: validate everything that later lands in ssh/scp commands
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || [[ "$port" -lt 1 || "$port" -gt 65535 ]]; then
+        ui_error "Invalid SSH port: $port"; pause; return
+    fi
+    if ! [[ "$host" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        ui_error "Invalid host: $host"; pause; return
+    fi
+    if [[ -f "$SERVERS_FILE" ]] && grep -q "^${name}|" "$SERVERS_FILE" 2>/dev/null; then
+        ui_error "A server named '$name' already exists."; pause; return
+    fi
 
     ui_ask user "SSH user" "root"
     user="${user:-root}"
+    if ! [[ "$user" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]; then
+        ui_error "Invalid SSH user: $user"; pause; return
+    fi
 
     echo ""
     ui_menu_title "Remote panel type"
@@ -2348,12 +2392,18 @@ _add_server() {
             panel_name="custom"
             ui_ask path "Remote certificate directory"
             path=$(sanitize_input "$path")
+            if ! [[ "$path" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+                ui_error "Invalid remote path (absolute, no spaces/quotes): $path"; pause; return
+            fi
             ;;
         *) ui_invalid; return ;;
     esac
 
     mkdir -p "$(dirname "$SERVERS_FILE")"
-    echo "${name}|${host}|${port}|${user}|${path}|${panel_name}" >> "$SERVERS_FILE"
+    if ! echo "${name}|${host}|${port}|${user}|${path}|${panel_name}" >> "$SERVERS_FILE"; then
+        ui_error "Could not write $SERVERS_FILE"; pause; return
+    fi
+    chmod 600 "$SERVERS_FILE" 2>/dev/null
 
     echo ""
     ui_success "Server added: $name ($user@$host:$port)"
@@ -2385,8 +2435,11 @@ _remove_server() {
     # Safe removal using temp file
     local tmp_file
     tmp_file=$(mktemp /tmp/ssl-manager-XXXXXX.tmp)
-    grep -v "^${remove_name}|" "$SERVERS_FILE" > "$tmp_file"
+    # MRM-046: literal name match (not regex), remove only the first hit
+    awk -F'|' -v n="$remove_name" 'BEGIN{done=0} {if(!done && $1==n){done=1; next} print}' \
+        "$SERVERS_FILE" > "$tmp_file"
     mv "$tmp_file" "$SERVERS_FILE"
+    chmod 600 "$SERVERS_FILE" 2>/dev/null
 
     ui_success "Removed: $remove_name"
     log_info "Removed server: $remove_name"
@@ -2436,8 +2489,13 @@ _setup_ssh_keys() {
 
     if [[ ! -f ~/.ssh/id_rsa ]]; then
         ui_note "Generating an SSH key pair…"
-        ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa -N ""
-        ui_success "Key generated: ~/.ssh/id_rsa"
+        mkdir -p ~/.ssh && chmod 700 ~/.ssh
+        if ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa -N ""; then
+            ui_success "Key generated: ~/.ssh/id_rsa"
+        else
+            ui_error "Key generation failed."
+            pause; return
+        fi
     else
         ui_success "Key present: ~/.ssh/id_rsa"
     fi
@@ -2461,7 +2519,11 @@ _setup_ssh_keys() {
             IFS='|' read -r name host port user path panel <<< "${servers[$i]}"
             echo ""
             ui_note "Installing key on $name ($host)…"
-            ssh-copy-id -p "$port" "$user@$host" 2>/dev/null || true
+            if ssh-copy-id -p "$port" "$user@$host"; then
+                ui_task_done ok "$name"
+            else
+                ui_task_done bad "$name — key NOT installed"
+            fi
         done
     else
         entry="${servers[$sel]}"
@@ -2553,17 +2615,36 @@ backup_certificates() {
     # MRM-045: the archive holds every private key — root-only, always
     chmod 700 "$SSL_BACKUP_DIR" "$backup_path" 2>/dev/null
 
+    local partial=0
     # Backup Let's Encrypt
     if [[ -d "/etc/letsencrypt" ]]; then
         ui_task "Copying /etc/letsencrypt"
-        cp -r /etc/letsencrypt "$backup_path/" 2>/dev/null && ui_task_done ok || ui_task_done warn "partial"
+        if cp -r /etc/letsencrypt "$backup_path/" 2>/dev/null; then
+            ui_task_done ok
+        else
+            ui_task_done warn "partial"; partial=1
+        fi
     fi
 
     # Backup panel certs
     if [[ -d "$PANEL_DEF_CERTS" ]]; then
         ui_task "Copying panel certificates"
         mkdir -p "$backup_path/panel-certs"
-        cp -r "$PANEL_DEF_CERTS"/* "$backup_path/panel-certs/" 2>/dev/null && ui_task_done ok || ui_task_done warn "partial"
+        if cp -r "$PANEL_DEF_CERTS"/* "$backup_path/panel-certs/" 2>/dev/null; then
+            ui_task_done ok
+        else
+            ui_task_done warn "partial"; partial=1
+        fi
+    fi
+    # MRM-046: node certs were missing from the backup entirely
+    if [[ -d "$NODE_DEF_CERTS" && "$NODE_DEF_CERTS" != "$PANEL_DEF_CERTS" ]]; then
+        ui_task "Copying node certificates"
+        mkdir -p "$backup_path/node-certs"
+        if cp -r "$NODE_DEF_CERTS"/* "$backup_path/node-certs/" 2>/dev/null; then
+            ui_task_done ok
+        else
+            ui_task_done warn "partial"; partial=1
+        fi
     fi
 
     # Create tarball
@@ -2585,7 +2666,11 @@ backup_certificates() {
     size=$(du -h "$final_path" 2>/dev/null | cut -f1)
 
     echo ""
-    ui_box_start ok "Certificate backup created"
+    if [[ $partial -eq 1 ]]; then
+        ui_box_start warn "Certificate backup created — PARTIAL, some files were not copied"
+    else
+        ui_box_start ok "Certificate backup created"
+    fi
     ui_box_line "File" "$final_path"
     ui_box_line "Size" "$size"
     ui_box_end
@@ -2680,6 +2765,10 @@ log_info "Auto-renew finished (certbot rc=\$RC)"
 exit \$RC
 WRAP_EOF
 
+    if [[ ! -s "$wrapper" ]]; then
+        ui_error "Could not write $wrapper — auto-renewal NOT configured."
+        pause; return 1
+    fi
     chmod 700 "$wrapper"
 
     # Cron entry (replaces the legacy deploy-hook approach)
@@ -2691,7 +2780,14 @@ PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
 0 3 * * * root /opt/mrm-manager/ssl-auto-renew.sh >> $SSL_LOG_DIR/auto-renew.log 2>&1
 EOF
 
+    if [[ ! -s "$cron_file" ]]; then
+        ui_error "Could not write $cron_file — auto-renewal NOT configured."
+        pause; return 1
+    fi
     chmod 644 "$cron_file"
+    if ! command -v crontab >/dev/null 2>&1 && [[ ! -d /etc/cron.d ]]; then
+        ui_warning "cron does not look installed — the job will not run until cron is present."
+    fi
 
     # Legacy hook from previous versions — no longer used
     rm -f /opt/mrm-manager/ssl-renew-hook.sh
@@ -2794,6 +2890,12 @@ view_ssl_logs() {
 ssl_menu() {
     init_logging
     local opt
+    # MRM-046: without a terminal (cron/pipe/closed stdin) the menu would
+    # spin forever printing "invalid" — bail out instead.
+    if [[ ! -t 0 ]]; then
+        ui_error "SSL menu needs an interactive terminal."
+        return 1
+    fi
 
     while true; do
         detect_active_panel > /dev/null
@@ -2808,7 +2910,11 @@ ssl_menu() {
                 IFS='|' read -r source domain cert_path days status <<< "$c"
                 if [[ "$days" =~ ^-?[0-9]+$ && "$days" -lt "$min_days" ]]; then min_days=$days; min_dom=$domain; fi
             done
-            if [[ $min_days -le $EXPIRY_CRITICAL_DAYS ]]; then
+            if [[ $min_days -le -999 ]]; then
+                ui_kv_state "Certificates" bad "${#certs[@]} found" "$min_dom is unreadable/broken"
+            elif [[ $min_days -lt 0 ]]; then
+                ui_kv_state "Certificates" bad "${#certs[@]} found" "$min_dom EXPIRED $(( -min_days )) days ago"
+            elif [[ $min_days -le $EXPIRY_CRITICAL_DAYS ]]; then
                 ui_kv_state "Certificates" bad "${#certs[@]} found" "$min_dom expires in $min_days days"
             elif [[ $min_days -le $EXPIRY_WARNING_DAYS ]]; then
                 ui_kv_state "Certificates" warn "${#certs[@]} found" "$min_dom expires in $min_days days"
