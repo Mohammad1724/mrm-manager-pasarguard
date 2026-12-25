@@ -120,7 +120,12 @@ ph_fix_jobs() {
     BACKUP_FILE="${PANEL_ENV}.mrm-bak-$(date +%Y%m%d-%H%M%S)"
     ui_header "Sync JOB Intervals" "Align JOB_* values with the official PasarGuard defaults"
     [ -f "$PANEL_ENV" ] || { ui_error "Panel .env not found: $PANEL_ENV"; pause; return 1; }
-    cp -f "$PANEL_ENV" "$BACKUP_FILE" 2>/dev/null
+    # MRM-050: .env holds secrets — backup is 600 and failure aborts the edit
+    if ! cp -f "$PANEL_ENV" "$BACKUP_FILE" 2>/dev/null; then
+        ui_error "Could not back up .env — edit aborted"
+        return 1
+    fi
+    chmod 600 "$BACKUP_FILE" 2>/dev/null
     ui_note "Backup: $BACKUP_FILE"
     echo ""
     local CHANGED=0

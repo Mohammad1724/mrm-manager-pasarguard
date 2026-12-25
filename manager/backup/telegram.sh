@@ -61,8 +61,12 @@ send_to_telegram() {
         log_backup "DEBUG" "Telegram response: $RESULT"
         if echo "$RESULT" | grep -q '"ok":true'; then log_backup "SUCCESS" "File sent to Telegram: $(basename "$FILE") $FILE_SIZE"; return 0; else log_backup "ERROR" "Failed to send to Telegram: $RESULT"; return 1; fi
     elif [ -n "$MESSAGE" ]; then
-        curl -4 -s "${CURL_PROXY_ARGS[@]}" -X POST "https://api.telegram.org/bot$TK/sendMessage" -d chat_id="$CH" --data-urlencode "text=$MESSAGE" > /dev/null
-        return $?
+        # MRM-050: HTTP/API errors are failures, not success
+        local MSG_RESULT
+        MSG_RESULT=$(curl -4 -s -m 60 "${CURL_PROXY_ARGS[@]}" -X POST "https://api.telegram.org/bot$TK/sendMessage" -d chat_id="$CH" --data-urlencode "text=$MESSAGE")
+        if echo "$MSG_RESULT" | grep -q '"ok":true'; then return 0; fi
+        log_backup "ERROR" "Telegram message failed: $MSG_RESULT"
+        return 1
     fi
     return 1
 }

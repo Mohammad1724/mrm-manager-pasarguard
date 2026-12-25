@@ -1,5 +1,5 @@
 #!/bin/bash
-# MRM Manager v1.5.22
+# MRM Manager v1.5.23
 # safe_ops.sh — restore points for risky operations
 # (theme install/activate, domain split, …): snapshot → change → roll back.
 

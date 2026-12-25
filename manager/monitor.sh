@@ -98,7 +98,8 @@ get_panel_status() {
         COMPOSE_FILE="$(get_panel_compose_file 2>/dev/null || true)"
     fi
     if [ -n "$COMPOSE_FILE" ]; then
-        if docker compose -f "$COMPOSE_FILE" ps 2>/dev/null | grep -q "Up"; then
+        # MRM-050: the PANEL service itself, not any container (DB up != panel up)
+        if timeout 20 docker compose -f "$COMPOSE_FILE" ps --status running --services 2>/dev/null | grep -qx "pasarguard"; then
             echo "up"
         else
             echo "down"
@@ -185,7 +186,7 @@ get_node_status() {
         COMPOSE_FILE="$(get_node_compose_file 2>/dev/null || true)"
     fi
     if [ -n "$COMPOSE_FILE" ]; then
-        if docker compose -f "$COMPOSE_FILE" ps 2>/dev/null | grep -q "Up"; then echo "up"; else echo "down"; fi
+        if timeout 20 docker compose -f "$COMPOSE_FILE" ps --status running --services 2>/dev/null | grep -qE '^(node|pasarguard-node)$'; then echo "up"; else echo "down"; fi
     elif docker ps --format '{{.Image}}' 2>/dev/null | grep -qE '^pasarguard/node(:|$)'; then
         echo "up"
     else

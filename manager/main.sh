@@ -203,8 +203,14 @@ uninstall_mrm_manager() {
     fi
     # Remove MRM cron jobs BEFORE removing files, otherwise they keep logging
     # "No such file" forever (MRM-014).
+    # MRM-050: never rm -rf an unexpected path
+    case "$MRM_DIR" in
+        /opt/mrm-manager|/usr/local/mrm-manager) ;;
+        *) ui_error "Refusing to delete unexpected MRM_DIR: $MRM_DIR"; return 1 ;;
+    esac
     crontab -l 2>/dev/null | grep -v -E "mrm-manager|/usr/local/bin/mrm" | crontab - 2>/dev/null || true
-    rm -rf "$MRM_DIR" /usr/local/bin/mrm /tmp/mrm* 2>/dev/null
+    rm -f /etc/cron.d/ssl-auto-renew /etc/cron.d/mrm-* 2>/dev/null
+    rm -rf "$MRM_DIR" /usr/local/bin/mrm 2>/dev/null
     echo ""
     ui_success "MRM Manager has been removed."
     echo ""

@@ -82,6 +82,15 @@ mrm_ssl_state() {
     local CERT_COUNT
     CERT_COUNT="$(mrm_ssl_cert_count)"
     if [ "$CERT_COUNT" -gt 0 ] 2>/dev/null; then
+        # MRM-050: expired/broken certs must not show green
+        if declare -f discover_all_certificates >/dev/null 2>&1; then
+            local crit
+            crit="$(discover_all_certificates 2>/dev/null | awk -F'|' '$5=="CRITICAL"||$5=="EXPIRED"||$5=="BROKEN"' | grep -c .)"
+            if [ "${crit:-0}" -gt 0 ] 2>/dev/null; then
+                echo "bad ${CERT_COUNT} certificates · ${crit} critical"
+                return
+            fi
+        fi
         if [ "$CERT_COUNT" -eq 1 ]; then echo "ok 1 certificate"; else echo "ok ${CERT_COUNT} certificates"; fi
     elif grep -qE "^[[:space:]]*(UVICORN_SSL_CERTFILE|UVICORN_SSL_KEYFILE)[[:space:]]*=" "$PANEL_ENV" "$NODE_ENV" 2>/dev/null; then
         echo "warn Custom certificate path"
