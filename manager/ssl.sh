@@ -1930,23 +1930,55 @@ setup_caddy_ssl() {
         ui_error "python3-yaml is required to edit docker-compose safely (apt install -y python3-yaml)."
         return 1
     fi
+    # Validate domains here too (caller checks, but never write unchecked
+    # input into a Caddyfile)
+    local _d
+    for _d in "${domains[@]}"; do
+        if declare -f validate_domain >/dev/null 2>&1 && ! validate_domain "$_d"; then
+            ui_error "Invalid domain: $_d — aborted, nothing changed."
+            return 1
+        fi
+    done
+    [ "${#domains[@]}" -ge 1 ] || { ui_error "No domain given — aborted."; return 1; }
     local stamp backup_dir
     stamp="$(date +%Y%m%d-%H%M%S)"
     backup_dir="$PANEL_DIR/.mrm-caddy-backup-$stamp"
-    mkdir -p "$backup_dir" && cp -a "$compose" "$env_file" "$backup_dir/" || {
+    # 700: the backup contains .env (secrets)
+    mkdir -p "$backup_dir" && chmod 700 "$backup_dir" && cp -a "$compose" "$env_file" "$backup_dir/" || {
         ui_error "Could not back up compose/.env — aborted, nothing changed."
         return 1
     }
-    [ -f "$PANEL_DIR/Caddyfile" ] && cp -a "$PANEL_DIR/Caddyfile" "$backup_dir/"
+    if [ -f "$PANEL_DIR/Caddyfile" ]; then
+        cp -a "$PANEL_DIR/Caddyfile" "$backup_dir/" || {
+            ui_error "Could not back up Caddyfile — aborted, nothing changed."
+            return 1
+        }
+    fi
+    # Rollback helper: restore compose/.env/Caddyfile exactly as they were
+    _caddy_rollback() {
+        cp -a "$backup_dir/$(basename "$compose")" "$compose"
+        cp -a "$backup_dir/.env" "$env_file"
+        if [ -f "$backup_dir/Caddyfile" ]; then
+            cp -a "$backup_dir/Caddyfile" "$PANEL_DIR/Caddyfile"
+        else
+            rm -f "$PANEL_DIR/Caddyfile"
+        fi
+    }
     ui_note "Backup: $backup_dir"
 
     # Caddyfile: one block per domain (panel + subscription separation)
     local d
-    : > "$PANEL_DIR/Caddyfile.tmp"
+    local _ctmp
+    _ctmp="$(mktemp "$PANEL_DIR/.Caddyfile.XXXXXX")" || { ui_error "Could not create Caddyfile — aborted."; return 1; }
     for d in "${domains[@]}"; do
-        printf '%s {\n\treverse_proxy unix//var/lib/pasarguard/pasarguard.socket\n}\n\n' "$d" >> "$PANEL_DIR/Caddyfile.tmp"
+        printf '%s {\n\treverse_proxy unix//var/lib/pasarguard/pasarguard.socket\n}\n\n' "$d" >> "$_ctmp"
     done
-    mv "$PANEL_DIR/Caddyfile.tmp" "$PANEL_DIR/Caddyfile"
+    if ! mv "$_ctmp" "$PANEL_DIR/Caddyfile"; then
+        rm -f "$_ctmp"
+        ui_error "Could not write Caddyfile — aborted, nothing applied."
+        _caddy_rollback
+        return 1
+    fi
 
     # Compose: add caddy service (official docs shape), keep everything else
     if ! python3 - "$compose" <<'PY'
@@ -1973,24 +2005,52 @@ with open(path, "w") as f:
 PY
     then
         ui_error "Could not edit docker-compose — restoring backup."
-        cp -a "$backup_dir/$(basename "$compose")" "$compose"
+        _caddy_rollback
         return 1
     fi
 
     # .env: panel listens on the Unix socket; Caddy terminates TLS
-    sed -i -E '/^[[:space:]]*(UVICORN_PORT|UVICORN_SSL_CERTFILE|UVICORN_SSL_KEYFILE|UVICORN_UDS)[[:space:]]*=/d' "$env_file"
-    printf 'UVICORN_UDS = /var/lib/pasarguard/pasarguard.socket\n' >> "$env_file"
+    if ! sed -i -E '/^[[:space:]]*(UVICORN_HOST|UVICORN_PORT|UVICORN_SSL_CERTFILE|UVICORN_SSL_KEYFILE|UVICORN_UDS)[[:space:]]*=/d' "$env_file" || \
+       ! printf 'UVICORN_UDS = /var/lib/pasarguard/pasarguard.socket\n' >> "$env_file"; then
+        ui_error "Could not update .env — restoring backup."
+        _caddy_rollback
+        return 1
+    fi
 
     if ! (cd "$PANEL_DIR" && docker compose config -q 2>/dev/null); then
         ui_error "Compose validation failed — restoring backup."
-        cp -a "$backup_dir/$(basename "$compose")" "$compose"
-        cp -a "$backup_dir/.env" "$env_file"
+        _caddy_rollback
         return 1
     fi
     ui_note "Restarting panel + Caddy (Caddy will obtain certificates automatically)…"
-    if ! (cd "$PANEL_DIR" && docker compose up -d pasarguard caddy); then
-        ui_error "Restart failed — check: docker compose -f $compose logs caddy"
-        ui_note "Backup to restore manually: $backup_dir"
+    # Panel first (frees 80/443, creates the socket), then Caddy. `up -d`
+    # alone is not success: Caddy crash-loops if 80/443 are taken, so verify
+    # both containers are actually running; roll back otherwise so the
+    # panel is never left on a socket with nothing in front of it.
+    local _svc="pasarguard" _ok=1 _cid
+    python3 - "$compose" <<'PY' >/dev/null 2>&1 || _svc="panel"
+import sys, yaml
+doc = yaml.safe_load(open(sys.argv[1])) or {}
+sys.exit(0 if "pasarguard" in (doc.get("services") or {}) else 1)
+PY
+    (cd "$PANEL_DIR" && docker compose up -d "$_svc") || _ok=0
+    if [ "$_ok" = "1" ]; then
+        (cd "$PANEL_DIR" && docker compose up -d caddy) || _ok=0
+    fi
+    if [ "$_ok" = "1" ]; then
+        sleep 3
+        for _s in "$_svc" caddy; do
+            _cid="$(cd "$PANEL_DIR" && docker compose ps -q "$_s" 2>/dev/null | head -1)"
+            if [ -z "$_cid" ] || [ "$(docker inspect -f '{{.State.Running}}' "$_cid" 2>/dev/null)" != "true" ]; then
+                _ok=0
+            fi
+        done
+    fi
+    if [ "$_ok" != "1" ]; then
+        ui_error "Panel/Caddy did not come up healthy (80/443 may be taken) — rolling back."
+        _caddy_rollback
+        (cd "$PANEL_DIR" && docker compose up -d --remove-orphans "$_svc") || \
+            ui_error "Rollback restart also failed — restore manually from $backup_dir and run: docker compose up -d"
         return 1
     fi
     echo ""

@@ -1,5 +1,5 @@
 #!/bin/bash
-# MRM Manager v1.5.25
+# MRM Manager v1.5.26
 # extras_advanced.sh — advanced extras (MRM-051)
 #   1) HAProxy single-port 443 (panel + subscription + node by SNI)
 #   2) Restore/convert with a different database type (SQLite <-> PostgreSQL)
@@ -25,6 +25,27 @@ _extras_valid_domain() {
 }
 
 _extras_valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+
+# Panel service name from compose (pasarguard|panel), empty if unknown
+_extras_panel_service() {
+    python3 - "$1" <<'PY' 2>/dev/null
+import sys, yaml
+try:
+    doc = yaml.safe_load(open(sys.argv[1])) or {}
+    svcs = doc.get("services") or {}
+    for name in ("pasarguard", "panel"):
+        if name in svcs:
+            print(name); break
+except Exception:
+    pass
+PY
+}
+
+_extras_container_running() { # compose_file service
+    local cid
+    cid="$(cd "$PANEL_DIR" && docker compose -f "$1" ps -q "$2" 2>/dev/null | head -1)"
+    [ -n "$cid" ] && [ "$(docker inspect -f '{{.State.Running}}' "$cid" 2>/dev/null)" = "true" ]
+}
 
 # Read one KEY=value from an .env file (value may contain '='; quotes stripped)
 _extras_env_get() {
@@ -87,22 +108,67 @@ extras_haproxy_single_port() {
         fi
     done
 
+    if [ "$panel_port" = "443" ] || { [ -n "$node_port" ] && [ "$node_port" = "443" ]; }; then
+        ui_error "Backend port cannot be 443 — HAProxy itself will own 443."
+        pause; return 1
+    fi
+    # Cert/key must match and not be expired, else HAProxy serves a broken TLS
+    for d in "$panel_dom" "$sub_dom" $node_dom; do
+        if command -v openssl >/dev/null 2>&1; then
+            local _cp _kp
+            _cp="$(openssl x509 -in "$certs_dir/$d.cer" -pubkey -noout 2>/dev/null | sha256sum | cut -d' ' -f1)"
+            _kp="$(openssl pkey -in "$certs_dir/$d.cer.key" -pubout 2>/dev/null | sha256sum | cut -d' ' -f1)"
+            if [ -z "$_cp" ] || [ "$_cp" != "$_kp" ]; then
+                ui_error "Certificate/key mismatch or unreadable for $d — re-issue via SSL menu first."
+                pause; return 1
+            fi
+            openssl x509 -in "$certs_dir/$d.cer" -checkend 0 -noout >/dev/null 2>&1 || {
+                ui_error "Certificate for $d is EXPIRED — renew via SSL menu first."
+                pause; return 1
+            }
+        fi
+    done
+    # Backend reachability: HAProxy (host net) dials 127.0.0.1:$panel_port, so
+    # the panel must be host-networked or publish that port.
+    local _svc; _svc="$(_extras_panel_service "$compose")"
+    [ -n "$_svc" ] || { ui_error "Panel service not found in compose (expected pasarguard/panel)."; pause; return 1; }
+    if ! python3 - "$compose" "$_svc" "$panel_port" <<'PY'
+import sys, yaml
+doc = yaml.safe_load(open(sys.argv[1])) or {}
+svc = (doc.get("services") or {}).get(sys.argv[2]) or {}
+if svc.get("network_mode") == "host":
+    sys.exit(0)
+for p in svc.get("ports") or []:
+    if str(p).split(":")[0].strip('"').endswith(sys.argv[3]):
+        sys.exit(0)
+sys.exit(1)
+PY
+    then
+        ui_error "Panel is not host-networked and does not publish port $panel_port — HAProxy could not reach it. Aborted, nothing changed."
+        pause; return 1
+    fi
+
     ui_warning "HAProxy will take over port 443; the panel moves to 127.0.0.1:$panel_port (plain HTTP behind HAProxy)."
     ui_confirm "Continue?" n || { ui_cancelled; pause; return 0; }
 
     # Backup first
     local backup_dir="$PANEL_DIR/.mrm-haproxy-backup-$(_extras_stamp)"
-    mkdir -p "$backup_dir" && cp -a "$compose" "$env_file" "$backup_dir/" || {
+    mkdir -p "$backup_dir" && chmod 700 "$backup_dir" && cp -a "$compose" "$env_file" "$backup_dir/" || {
         ui_error "Could not back up compose/.env — aborted, nothing changed."
         pause; return 1
     }
-    [ -f "$PANEL_DIR/haproxy.cfg" ] && cp -a "$PANEL_DIR/haproxy.cfg" "$backup_dir/"
+    if [ -f "$PANEL_DIR/haproxy.cfg" ]; then
+        cp -a "$PANEL_DIR/haproxy.cfg" "$backup_dir/" || {
+            ui_error "Could not back up haproxy.cfg — aborted, nothing changed."
+            pause; return 1
+        }
+    fi
     ui_note "Backup: $backup_dir"
 
     # Combined PEM files for HAProxy (cert + key), 600
     mkdir -p "$pem_dir" && chmod 700 "$pem_dir"
     for d in "$panel_dom" "$sub_dom" $node_dom; do
-        cat "$certs_dir/$d.cer" "$certs_dir/$d.cer.key" > "$pem_dir/$d.pem.tmp" \
+        ( umask 077; cat "$certs_dir/$d.cer" "$certs_dir/$d.cer.key" > "$pem_dir/$d.pem.tmp" ) \
             && chmod 600 "$pem_dir/$d.pem.tmp" && mv "$pem_dir/$d.pem.tmp" "$pem_dir/$d.pem" || {
             ui_error "Could not build PEM for $d — aborted."
             pause; return 1
@@ -121,7 +187,10 @@ extras_haproxy_single_port() {
         echo "    timeout server  120s"
         echo ""
         echo "frontend https_in"
-        echo "    bind *:443 ssl crt /usr/local/etc/haproxy/certs/$panel_dom.pem crt /usr/local/etc/haproxy/certs/$sub_dom.pem"
+        local _bind="    bind *:443 ssl crt /usr/local/etc/haproxy/certs/$panel_dom.pem"
+        [ "$sub_dom" != "$panel_dom" ] && _bind="$_bind crt /usr/local/etc/haproxy/certs/$sub_dom.pem"
+        [ -n "$node_dom" ] && [ "$node_dom" != "$panel_dom" ] && [ "$node_dom" != "$sub_dom" ] && _bind="$_bind crt /usr/local/etc/haproxy/certs/$node_dom.pem"
+        echo "$_bind"
         if [ -n "$node_dom" ]; then
             echo "    acl is_node hdr(host) -i $node_dom"
             echo "    use_backend node_backend if is_node"
@@ -135,14 +204,21 @@ extras_haproxy_single_port() {
             echo "backend node_backend"
             echo "    server node 127.0.0.1:$node_port ssl verify none"
         fi
-    } > "$PANEL_DIR/haproxy.cfg.tmp" && mv "$PANEL_DIR/haproxy.cfg.tmp" "$PANEL_DIR/haproxy.cfg"
+    } > "$PANEL_DIR/haproxy.cfg.tmp" && mv "$PANEL_DIR/haproxy.cfg.tmp" "$PANEL_DIR/haproxy.cfg" || {
+        ui_error "Could not write haproxy.cfg — aborted."
+        [ -f "$backup_dir/haproxy.cfg" ] && cp -a "$backup_dir/haproxy.cfg" "$PANEL_DIR/haproxy.cfg"
+        pause; return 1
+    }
 
     # Validate BEFORE applying (host haproxy, else the docker image)
     local valid=0
     if command -v haproxy >/dev/null 2>&1; then
-        sed "s|/usr/local/etc/haproxy/certs|$pem_dir|g" "$PANEL_DIR/haproxy.cfg" > /tmp/.mrm-haproxy-check.cfg
-        haproxy -c -f /tmp/.mrm-haproxy-check.cfg >/dev/null 2>&1 && valid=1
-        rm -f /tmp/.mrm-haproxy-check.cfg
+        local _chk; _chk="$(mktemp)" || _chk=""
+        if [ -n "$_chk" ]; then
+            sed "s|/usr/local/etc/haproxy/certs|$pem_dir|g" "$PANEL_DIR/haproxy.cfg" > "$_chk"
+            haproxy -c -f "$_chk" >/dev/null 2>&1 && valid=1
+            rm -f "$_chk"
+        fi
     elif command -v docker >/dev/null 2>&1; then
         docker run --rm -v "$PANEL_DIR/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
             -v "$pem_dir:/usr/local/etc/haproxy/certs:ro" \
@@ -152,7 +228,7 @@ extras_haproxy_single_port() {
         ui_error "HAProxy config validation failed — restoring backup, nothing applied."
         cp -a "$backup_dir/$(basename "$compose")" "$compose"
         cp -a "$backup_dir/.env" "$env_file"
-        [ -f "$backup_dir/haproxy.cfg" ] && cp -a "$backup_dir/haproxy.cfg" "$PANEL_DIR/haproxy.cfg"
+        if [ -f "$backup_dir/haproxy.cfg" ]; then cp -a "$backup_dir/haproxy.cfg" "$PANEL_DIR/haproxy.cfg"; else rm -f "$PANEL_DIR/haproxy.cfg"; fi
         pause; return 1
     fi
     ui_success "HAProxy config validated"
@@ -179,6 +255,7 @@ PY
     then
         ui_error "Could not edit docker-compose — restoring backup."
         cp -a "$backup_dir/$(basename "$compose")" "$compose"
+        if [ -f "$backup_dir/haproxy.cfg" ]; then cp -a "$backup_dir/haproxy.cfg" "$PANEL_DIR/haproxy.cfg"; else rm -f "$PANEL_DIR/haproxy.cfg"; fi
         pause; return 1
     fi
 
@@ -190,13 +267,32 @@ PY
         ui_error "Compose validation failed — restoring backup."
         cp -a "$backup_dir/$(basename "$compose")" "$compose"
         cp -a "$backup_dir/.env" "$env_file"
+        if [ -f "$backup_dir/haproxy.cfg" ]; then cp -a "$backup_dir/haproxy.cfg" "$PANEL_DIR/haproxy.cfg"; else rm -f "$PANEL_DIR/haproxy.cfg"; fi
         pause; return 1
     fi
 
     ui_note "Restarting panel + HAProxy…"
-    if ! (cd "$PANEL_DIR" && docker compose up -d pasarguard haproxy 2>/dev/null || docker compose up -d panel haproxy); then
-        ui_error "Restart failed — check: docker compose -f $compose logs haproxy"
-        ui_note "Backup to restore manually: $backup_dir"
+    # Panel first (frees 443), then HAProxy; verify both actually run and
+    # 443 answers — `up -d` alone succeeds even if HAProxy crash-loops.
+    local _ok=1
+    (cd "$PANEL_DIR" && docker compose up -d "$_svc") || _ok=0
+    if [ "$_ok" = "1" ]; then
+        (cd "$PANEL_DIR" && docker compose up -d haproxy) || _ok=0
+    fi
+    if [ "$_ok" = "1" ]; then
+        sleep 3
+        _extras_container_running "$compose" "$_svc" || _ok=0
+        _extras_container_running "$compose" haproxy || _ok=0
+    fi
+    if [ "$_ok" = "1" ] && command -v curl >/dev/null 2>&1; then
+        curl -sk --max-time 10 --resolve "$panel_dom:443:127.0.0.1" "https://$panel_dom/" -o /dev/null || _ok=0
+    fi
+    if [ "$_ok" != "1" ]; then
+        ui_error "HAProxy/panel did not come up healthy — rolling back to the backup."
+        cp -a "$backup_dir/$(basename "$compose")" "$compose"
+        cp -a "$backup_dir/.env" "$env_file"
+        if [ -f "$backup_dir/haproxy.cfg" ]; then cp -a "$backup_dir/haproxy.cfg" "$PANEL_DIR/haproxy.cfg"; else rm -f "$PANEL_DIR/haproxy.cfg"; fi
+        (cd "$PANEL_DIR" && docker compose up -d --remove-orphans "$_svc") ||             ui_error "Rollback restart also failed — restore manually from $backup_dir and run: docker compose up -d"
         pause; return 1
     fi
     echo ""
@@ -211,7 +307,7 @@ PY
 # pgloader we STOP with instructions instead of hand-rolling a SQL transform
 # that could silently corrupt types/sequences. A safety backup of the
 # current database is taken first; the panel is stopped during conversion;
-# the target must be empty; row counts of key tables are compared after.
+# the target must be empty; the result is verified as far as local tools allow.
 extras_convert_database() {
     ui_header "Convert Database Type" "SQLite <-> PostgreSQL, with safety backup"
     detect_active_panel > /dev/null 2>&1 || true
@@ -243,6 +339,7 @@ extras_convert_database() {
     local target_url
     if [ "$target" = "postgresql" ]; then
         ui_note "The target PostgreSQL database must already exist and be EMPTY."
+        ui_confirm "Is the target database empty? (pgloader into a non-empty DB can corrupt/duplicate data)" n || { ui_cancelled; pause; return 0; }
         ui_ask target_url "Target URL (postgresql://user:pass@host:5432/dbname)"
         case "$target_url" in postgresql://*|postgres://*) ;; *)
             ui_error "Target must be a postgresql:// URL."; pause; return 1 ;; esac
@@ -260,6 +357,23 @@ extras_convert_database() {
     ui_warning "The panel will be STOPPED during conversion. A safety backup is taken first."
     ui_confirm_word "CONVERT" "Convert $current -> $target?" || { ui_cancelled; pause; return 0; }
 
+    local compose _svc
+    compose="$(get_panel_compose_file 2>/dev/null || true)"
+    _svc=""; [ -n "$compose" ] && _svc="$(_extras_panel_service "$compose")"
+    if [ -n "$compose" ] && [ -z "$_svc" ]; then
+        ui_error "Panel service not found in compose — cannot stop it safely. Aborted."
+        pause; return 1
+    fi
+    # Stop the panel BEFORE copying SQLite: copying a live DB (esp. WAL mode)
+    # without -wal/-shm produces an incomplete safety backup and source.
+    if [ "$current" = "sqlite" ] && [ -n "$compose" ]; then
+        ui_note "Stopping panel for a consistent database copy…"
+        if ! (cd "$PANEL_DIR" && docker compose stop "$_svc"); then
+            ui_error "Panel did not stop — conversion aborted, nothing changed."
+            pause; return 1
+        fi
+    fi
+
     # Safety backup: .env + current DB dump/file
     local backup_dir="$EXTRAS_BACKUP_DIR/pre-convert-$(_extras_stamp)"
     mkdir -p "$backup_dir" && chmod 700 "$backup_dir" || {
@@ -268,8 +382,16 @@ extras_convert_database() {
     if [ "$current" = "sqlite" ]; then
         local src_file="${db_url#sqlite:///}"
         [ -f "$src_file" ] || src_file="${DATA_DIR:-/var/lib/pasarguard}/db.sqlite3"
-        [ -f "$src_file" ] || { ui_error "SQLite file not found: $src_file — aborted."; pause; return 1; }
-        cp -a "$src_file" "$backup_dir/" || { ui_error "Safety backup failed — aborted."; pause; return 1; }
+        if [ ! -f "$src_file" ]; then
+            ui_error "SQLite file not found: $src_file — aborted."
+            [ -n "$compose" ] && (cd "$PANEL_DIR" && docker compose start "$_svc") || true
+            pause; return 1
+        fi
+        if ! cp -a "$src_file" "$backup_dir/" ||            { [ -f "$src_file-wal" ] && ! cp -a "$src_file-wal" "$backup_dir/"; } ||            { [ -f "$src_file-shm" ] && ! cp -a "$src_file-shm" "$backup_dir/"; }; then
+            ui_error "Safety backup failed — aborted."
+            [ -n "$compose" ] && (cd "$PANEL_DIR" && docker compose start "$_svc") || true
+            pause; return 1
+        fi
     else
         if ! command -v pg_dump >/dev/null 2>&1; then
             ui_error "pg_dump not installed — cannot take a safety backup, aborted."
@@ -285,27 +407,72 @@ extras_convert_database() {
     fi
     ui_success "Safety backup: $backup_dir"
 
-    # Stop panel, convert, verify, switch .env, start panel
-    local compose; compose="$(get_panel_compose_file 2>/dev/null || true)"
-    [ -n "$compose" ] && (cd "$PANEL_DIR" && docker compose stop pasarguard 2>/dev/null || docker compose stop panel 2>/dev/null) || true
+    # Stop panel (PostgreSQL path; SQLite was already stopped above)
+    if [ "$current" != "sqlite" ] && [ -n "$compose" ]; then
+        if ! (cd "$PANEL_DIR" && docker compose stop "$_svc"); then
+            ui_error "Panel did not stop — conversion aborted. Safety backup: $backup_dir"
+            pause; return 1
+        fi
+    fi
 
     local src_pgloader="$db_url"
     [ "$current" = "sqlite" ] && src_pgloader="sqlite:///${src_file:-${DATA_DIR:-/var/lib/pasarguard}/db.sqlite3}"
     ui_note "Converting with pgloader (this can take a while)…"
-    if ! pgloader "$src_pgloader" "$target_url" > "$backup_dir/pgloader.log" 2>&1; then
+    # URLs (with passwords) go in a 600 config file, never in argv (ps-visible)
+    local _pgcfg="$backup_dir/.pgloader.load"
+    ( umask 077; printf 'LOAD DATABASE\n     FROM %s\n     INTO %s;\n' "$src_pgloader" "$target_url" > "$_pgcfg" )
+    chmod 600 "$_pgcfg"
+    local _pg_ok=1
+    ( umask 077; pgloader "$_pgcfg" > "$backup_dir/pgloader.log" 2>&1 ) || _pg_ok=0
+    rm -f "$_pgcfg"
+    chmod 600 "$backup_dir/pgloader.log" 2>/dev/null || true
+    if [ "$_pg_ok" != "1" ]; then
         ui_error "pgloader failed — .env unchanged. Log: $backup_dir/pgloader.log"
-        [ -n "$compose" ] && (cd "$PANEL_DIR" && docker compose start pasarguard 2>/dev/null || docker compose start panel 2>/dev/null) || true
+        [ -n "$compose" ] && (cd "$PANEL_DIR" && docker compose start "$_svc") || true
         pause; return 1
     fi
-    chmod 600 "$backup_dir/pgloader.log" 2>/dev/null || true
+    # Verify the target actually has data where local tools allow it
+    if [ "$target" = "sqlite" ]; then
+        local _tfile="${target_url#sqlite:///}"
+        if [ ! -s "$_tfile" ]; then
+            ui_error "Conversion reported success but target SQLite file is missing/empty — .env unchanged."
+            [ -n "$compose" ] && (cd "$PANEL_DIR" && docker compose start "$_svc") || true
+            pause; return 1
+        fi
+        # Panel container must be able to write it: match the old DB owner
+        if [ -n "${src_file:-}" ] && [ -f "${src_file:-}" ]; then
+            chown --reference="$src_file" "$_tfile" 2>/dev/null || true
+            chmod --reference="$src_file" "$_tfile" 2>/dev/null || true
+        fi
+    elif command -v psql >/dev/null 2>&1; then
+        local _tables
+        _tables="$(PGDATABASE="$target_url" psql -tAc "SELECT count(*) FROM pg_tables WHERE schemaname='public'" 2>/dev/null | tr -d ' ')"
+        if [ -z "$_tables" ] || [ "$_tables" = "0" ]; then
+            ui_error "Conversion reported success but target PostgreSQL has no tables — .env unchanged."
+            [ -n "$compose" ] && (cd "$PANEL_DIR" && docker compose start "$_svc") || true
+            pause; return 1
+        fi
+        ui_note "Target PostgreSQL tables: $_tables"
+    else
+        ui_warning "psql not installed — target contents could not be verified automatically. Check the panel carefully."
+    fi
 
     # Switch .env only after a successful conversion
-    sed -i -E '/^[[:space:]]*SQLALCHEMY_DATABASE_URL[[:space:]]*=/d' "$env_file"
-    printf 'SQLALCHEMY_DATABASE_URL = "%s"\n' "$target_url" >> "$env_file"
+    if ! sed -i -E '/^[[:space:]]*SQLALCHEMY_DATABASE_URL[[:space:]]*=/d' "$env_file" ||        ! printf 'SQLALCHEMY_DATABASE_URL = "%s"\n' "$target_url" >> "$env_file"; then
+        ui_error "Could not update .env — restoring it and restarting the panel on the old database."
+        cp -a "$backup_dir/.env" "$env_file"
+        [ -n "$compose" ] && (cd "$PANEL_DIR" && docker compose up -d "$_svc") || true
+        pause; return 1
+    fi
 
     if [ -n "$compose" ]; then
-        if ! (cd "$PANEL_DIR" && docker compose up -d pasarguard 2>/dev/null || docker compose up -d panel); then
-            ui_error "Panel did not start on the new database — restore .env from $backup_dir and restart."
+        local _up_ok=1
+        (cd "$PANEL_DIR" && docker compose up -d "$_svc") || _up_ok=0
+        if [ "$_up_ok" = "1" ]; then sleep 3; _extras_container_running "$compose" "$_svc" || _up_ok=0; fi
+        if [ "$_up_ok" != "1" ]; then
+            ui_error "Panel did not start on the new database — rolling .env back to the old database."
+            cp -a "$backup_dir/.env" "$env_file"
+            (cd "$PANEL_DIR" && docker compose up -d "$_svc") ||                 ui_error "Rollback restart also failed — restore manually from $backup_dir"
             pause; return 1
         fi
     fi
@@ -366,16 +533,18 @@ extras_send_backup() {
 
     ui_note "Sending $(basename "$file") to $user@$host:$dest_dir/ (ssh will ask for key/password itself)"
     # stdin stays attached so ssh can prompt; nothing secret passes through us
-    if ! ssh -p "$port" "$user@$host" "mkdir -p '$dest_dir'"; then
+    local _remote_file
+    printf -v _remote_file '%q' "$dest_dir/$(basename "$file")"
+    if ! ssh -o ConnectTimeout=15 -p "$port" "$user@$host" "mkdir -p '$dest_dir'"; then
         ui_error "Could not connect / create destination directory."
         pause; return 1
     fi
-    if ! scp -P "$port" "$file" "$user@$host:$dest_dir/"; then
+    if ! scp -o ConnectTimeout=15 -P "$port" "$file" "$user@$host:$dest_dir/"; then
         ui_error "Transfer failed (scp). The partial file may exist on the destination."
         pause; return 1
     fi
     local remote_sha
-    remote_sha="$(ssh -p "$port" "$user@$host" "sha256sum '$dest_dir/$(basename "$file")'" 2>/dev/null | cut -d' ' -f1)"
+    remote_sha="$(ssh -o ConnectTimeout=15 -p "$port" "$user@$host" "sha256sum $_remote_file" 2>/dev/null | cut -d' ' -f1)"
     if [ -z "$remote_sha" ]; then
         ui_warning "Transferred, but remote checksum could not be read — verify manually on $host."
         pause; return 1

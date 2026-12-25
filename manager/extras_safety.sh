@@ -56,7 +56,7 @@ _extras_safe_path() {
     esac
     case "$p" in
         /|"$MRM_SAFETY_STATE_DIR"|"$MRM_SAFETY_STATE_DIR"/*) return 1 ;;
-        *"/../"*|*"/.."|*"|"*|*$'\t'*|*$'\n'*) return 1 ;;
+        *"/../"*|*"/.."|*"/./"*|*"/."|*/|*"|"*|*$'\t'*|*$'\n'*) return 1 ;;
     esac
     return 0
 }
@@ -110,30 +110,52 @@ _extras_restart_service() {
 # original is moved aside first and put back if the copy fails, so a failed
 # restore never leaves the path missing.
 _extras_restore_path() {
-    local backup="$1" original="$2" tmp aside=""
+    local backup="$1" original="$2" tmpdir asidedir=""
     [ -e "$backup" ] || [ -L "$backup" ] || return 1
+    [ "$backup" = "$original" ] && return 1
     mkdir -p "$(dirname "$original")" || return 1
-    tmp="${original}.mrm-restore.$$"
-    rm -rf "$tmp"
-    cp -a "$backup" "$tmp" || { rm -rf "$tmp"; return 1; }
-    if [ -e "$original" ] || [ -L "$original" ]; then
-        aside="${original}.mrm-aside.$$"
-        rm -rf "$aside"
-        mv "$original" "$aside" || { rm -rf "$tmp"; return 1; }
+    # mktemp dirs (not predictable names): a pre-planted symlink at a guessed
+    # path must not redirect the copy.
+    tmpdir="$(mktemp -d "$(dirname "$original")/.mrm-restore.XXXXXX")" || return 1
+    if ! cp -a "$backup" "$tmpdir/item"; then
+        rm -rf "$tmpdir"; return 1
     fi
-    if mv "$tmp" "$original"; then
-        [ -n "$aside" ] && rm -rf "$aside"
+    if [ -e "$original" ] || [ -L "$original" ]; then
+        asidedir="$(mktemp -d "$(dirname "$original")/.mrm-aside.XXXXXX")" || { rm -rf "$tmpdir"; return 1; }
+        if ! mv "$original" "$asidedir/item"; then
+            rm -rf "$tmpdir" "$asidedir"; return 1
+        fi
+    fi
+    if mv "$tmpdir/item" "$original"; then
+        rm -rf "$tmpdir"
+        [ -n "$asidedir" ] && rm -rf "$asidedir"
         return 0
     fi
-    [ -n "$aside" ] && mv "$aside" "$original" 2>/dev/null
-    rm -rf "$tmp"
+    [ -n "$asidedir" ] && mv "$asidedir/item" "$original" 2>/dev/null
+    rm -rf "$tmpdir" "$asidedir"
     return 1
 }
 
 # ─── changes.log ─────────────────────────────────────────────────────────────
 
+# Serialize arm/confirm and changes.log read-modify-write against each
+# other; without this, concurrent arms mix backups and a concurrent
+# append is lost when remove rewrites the log.
+_extras_with_lock() {
+    mkdir -p "$MRM_SAFETY_STATE_DIR" 2>/dev/null || { "$@"; return $?; }
+    local fd rc
+    exec {fd}>"$MRM_SAFETY_STATE_DIR/.extras-safety.lock" || { "$@"; return $?; }
+    if command -v flock >/dev/null 2>&1; then flock "$fd" || true; fi
+    # Long-lived children (the rollback timer) must close this fd or they
+    # keep the lock held and confirm deadlocks until the timer fires.
+    _EXTRAS_LOCK_FD="$fd" "$@"; rc=$?
+    exec {fd}>&-
+    return "$rc"
+}
+
 # mrm_record_change "description" BACKUP_PATH ORIGINAL_PATH
-mrm_record_change() {
+mrm_record_change() { _extras_with_lock _extras_record_change "$@"; }
+_extras_record_change() {
     local desc="$1" backup="$2" original="$3"
     # The backup itself lives under MRM's state dir by design; only the
     # original must pass the full safety check.
@@ -161,6 +183,18 @@ _extras_load_changes() {
         original="${line##*|}"; rest="${line%|*}"
         backup="${rest##*|}";   rest="${rest%|*}"
         time="${rest%%|*}";     desc="${rest#*|}"
+        case "$original" in
+            backup=*)
+                # extras_optimize.sh format: TIME|ACTION|DETAILS|backup=PATH
+                # with the original as file=PATH inside DETAILS. Entries
+                # without a backup (backup=none) are not undoable: skip.
+                # Here $backup holds DETAILS and $desc holds the action.
+                local opt_backup="${original#backup=}" opt_original="" details="$backup"
+                case " $details " in *" file="*) opt_original="${details##* file=}"; opt_original="${opt_original%% *}" ;; esac
+                [ -n "$opt_original" ] && [ "$opt_backup" != "none" ] || continue
+                backup="$opt_backup"; original="$opt_original"
+                ;;
+        esac
         [ -n "$time" ] && [ -n "$backup" ] && [ -n "$original" ] || continue
         _EXTRAS_CH_TIME+=("$time");   _EXTRAS_CH_DESC+=("$desc")
         _EXTRAS_CH_BACKUP+=("$backup"); _EXTRAS_CH_ORIGINAL+=("$original")
@@ -170,7 +204,8 @@ _extras_load_changes() {
 }
 
 # Remove the first occurrence of each given exact line from changes.log.
-_extras_remove_change_lines() {
+_extras_remove_change_lines() { _extras_with_lock _extras_remove_change_lines_locked "$@"; }
+_extras_remove_change_lines_locked() {
     [ "$#" -gt 0 ] || return 0
     [ -r "$MRM_CHANGES_LOG" ] || return 0
     local -a drop=("$@")
@@ -206,7 +241,9 @@ _extras_undo_one() {
         return 1
     fi
     if [ -e "$original" ] || [ -L "$original" ]; then
-        local pre="$_EXTRAS_UNDO_DIR/pre-undo-$(date +%Y%m%d-%H%M%S)-$$-$idx"
+        # Unique even for two undos of the same entry within one second:
+        # cp -a into an existing dir would nest and corrupt the record.
+        local pre="$_EXTRAS_UNDO_DIR/pre-undo-$(date +%Y%m%d-%H%M%S)-$$-$idx-$RANDOM$RANDOM"
         mkdir -p "$_EXTRAS_UNDO_DIR" && chmod 700 "$_EXTRAS_UNDO_DIR" 2>/dev/null
         if cp -a "$original" "$pre"; then
             mrm_record_change "Before undo: $desc" "$pre" "$original" || true
@@ -247,6 +284,7 @@ STATE_DIR="__STATE_DIR__"
 # Never roll back before the deadline, even if a timer fires early:
 # wait out the remaining time (confirm can still cancel us meanwhile).
 deadline="$(cat "$STATE_DIR/deadline" 2>/dev/null || echo 0)"
+case "$deadline" in ''|*[!0-9]*) deadline=0 ;; esac
 while [ "$(date +%s)" -lt "$deadline" ]; do
     [ -e "$STATE_DIR/confirmed" ] && exit 0
     sleep 2
@@ -264,14 +302,24 @@ while IFS="$(printf '\t')" read -r backup original existed; do
     [ -n "$original" ] || continue
     if [ "$existed" = "1" ]; then
         mkdir -p "$(dirname "$original")"
-        tmp="${original}.mrm-rollback.$$"
-        rm -rf "$tmp"
-        if cp -a "$backup" "$tmp"; then
-            rm -rf "$original"
-            mv "$tmp" "$original" && echo "  restored $original" || echo "  FAILED $original"
+        tmpdir="$(mktemp -d "$(dirname "$original")/.mrm-rollback.XXXXXX" 2>/dev/null)"
+        if [ -n "$tmpdir" ] && cp -a "$backup" "$tmpdir/item"; then
+            asidedir=""
+            if [ -e "$original" ] || [ -L "$original" ]; then
+                asidedir="$(mktemp -d "$(dirname "$original")/.mrm-aside.XXXXXX" 2>/dev/null)"
+                [ -n "$asidedir" ] && mv "$original" "$asidedir/item" || asidedir=""
+            fi
+            if mv "$tmpdir/item" "$original"; then
+                echo "  restored $original"
+                [ -n "$asidedir" ] && rm -rf "$asidedir"
+            else
+                echo "  FAILED $original"
+                [ -n "$asidedir" ] && mv "$asidedir/item" "$original" 2>/dev/null
+            fi
+            rm -rf "$tmpdir"
         else
             echo "  FAILED (copy) $original"
-            rm -rf "$tmp"
+            [ -n "$tmpdir" ] && rm -rf "$tmpdir"
         fi
     else
         rm -rf "$original"
@@ -285,14 +333,17 @@ while IFS= read -r svc; do
             if command -v sshd >/dev/null 2>&1 && ! sshd -t 2>/dev/null; then
                 echo "  sshd config test failed — sshd not restarted"
             else
-                systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null
-                echo "  restarted ssh"
+                if systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null; then
+                    echo "  restarted ssh"
+                else
+                    echo "  FAILED restart ssh"
+                fi
             fi
             ;;
         ufw)
             if command -v ufw >/dev/null 2>&1; then ufw reload >/dev/null 2>&1
-            else systemctl restart ufw 2>/dev/null; fi
-            echo "  reloaded ufw"
+            else systemctl restart ufw 2>/dev/null; fi \
+                && echo "  reloaded ufw" || echo "  FAILED reload ufw"
             ;;
         iptables)
             if command -v netfilter-persistent >/dev/null 2>&1; then
@@ -303,8 +354,11 @@ while IFS= read -r svc; do
             echo "  reloaded iptables"
             ;;
         netplan)
-            command -v netplan >/dev/null 2>&1 && netplan apply >/dev/null 2>&1
-            echo "  applied netplan"
+            if command -v netplan >/dev/null 2>&1 && netplan apply >/dev/null 2>&1; then
+                echo "  applied netplan"
+            else
+                echo "  FAILED apply netplan"
+            fi
             ;;
         *)
             systemctl restart "$svc" 2>/dev/null && echo "  restarted $svc" || echo "  FAILED restart $svc"
@@ -314,29 +368,50 @@ done < "$STATE_DIR/services.txt"
 touch "$STATE_DIR/rolled_back"
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Rollback done."
 EOS
-    # Inject the real state dir (quoted for the generated script).
-    local quoted
+    # Inject the real state dir (quoted for the generated script) with a
+    # literal bash substitution — sed would break on | or & in the path.
+    local quoted content
     quoted="$(printf '%q' "$state")"
-    sed -i "s|__STATE_DIR__|$quoted|" "$state/rollback.sh" || return 1
+    content="$(cat "$state/rollback.sh")" || return 1
+    printf '%s\n' "${content//__STATE_DIR__/$quoted}" > "$state/rollback.sh" || return 1
     chmod 700 "$state/rollback.sh"
 }
 
+# Kill the nohup timer only if that pid is still our rollback wrapper —
+# a finished timer's pid may have been recycled by an unrelated process.
+_extras_kill_timer_pid() {
+    local pidfile="$1" pid
+    [ -r "$pidfile" ] || return 0
+    pid="$(cat "$pidfile" 2>/dev/null)"
+    case "$pid" in ''|*[!0-9]*) return 0 ;; esac
+    if [ -r "/proc/$pid/cmdline" ]; then
+        tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'rollback\.sh' || return 0
+    fi
+    kill "$pid" 2>/dev/null || true
+}
+
 # arm_timed_rollback [--seconds N] [--service NAME]... FILE...
-arm_timed_rollback() {
+arm_timed_rollback() { _extras_with_lock _extras_arm_timed_rollback "$@"; }
+_extras_arm_timed_rollback() {
     local seconds="$_EXTRAS_DEFAULT_SECONDS"
     local -a services=() files=()
     while [ "$#" -gt 0 ]; do
         case "$1" in
-            --seconds) seconds="${2:-}"; shift 2 ;;
-            --service) services+=("${2:-}"); shift 2 ;;
+            --seconds)
+                [ "$#" -ge 2 ] || { ui_error "--seconds needs a value."; return 1; }
+                seconds="$2"; shift 2 ;;
+            --service)
+                [ "$#" -ge 2 ] || { ui_error "--service needs a value."; return 1; }
+                services+=("$2"); shift 2 ;;
             --) shift; while [ "$#" -gt 0 ]; do files+=("$1"); shift; done ;;
             *) files+=("$1"); shift ;;
         esac
     done
-    if ! [[ "$seconds" =~ ^[0-9]+$ ]] || [ "$seconds" -lt 1 ] || [ "$seconds" -gt 3600 ]; then
+    if ! [[ "$seconds" =~ ^[0-9]+$ ]] || [ "${#seconds}" -gt 4 ] || [ "$((10#$seconds))" -lt 1 ] || [ "$((10#$seconds))" -gt 3600 ]; then
         ui_error "Invalid --seconds: $seconds (1-3600)"
         return 1
     fi
+    seconds="$((10#$seconds))"
     if [ "${#files[@]}" -eq 0 ]; then
         ui_error "arm_timed_rollback: no files given."
         return 1
@@ -362,7 +437,7 @@ arm_timed_rollback() {
             if [ -r "$_EXTRAS_ROLLBACK_DIR/unit" ]; then
                 systemctl stop "$(cat "$_EXTRAS_ROLLBACK_DIR/unit").timer" "$(cat "$_EXTRAS_ROLLBACK_DIR/unit").service" 2>/dev/null
             fi
-            [ -r "$_EXTRAS_ROLLBACK_DIR/pid" ] && kill "$(cat "$_EXTRAS_ROLLBACK_DIR/pid")" 2>/dev/null
+            _extras_kill_timer_pid "$_EXTRAS_ROLLBACK_DIR/pid"
             rm -rf "$_EXTRAS_ROLLBACK_DIR"
         else
             ui_error "A timed rollback is already armed — confirm it first (confirm_timed_rollback)."
@@ -372,9 +447,13 @@ arm_timed_rollback() {
 
     mkdir -p "$_EXTRAS_ROLLBACK_DIR/backups" || return 1
     chmod 700 "$_EXTRAS_ROLLBACK_DIR" "$_EXTRAS_ROLLBACK_DIR/backups" 2>/dev/null || true
-    : > "$_EXTRAS_ROLLBACK_DIR/manifest.tsv"
-    : > "$_EXTRAS_ROLLBACK_DIR/services.txt"
-    : > "$_EXTRAS_ROLLBACK_DIR/lock"
+    if ! { : > "$_EXTRAS_ROLLBACK_DIR/manifest.tsv" \
+        && : > "$_EXTRAS_ROLLBACK_DIR/services.txt" \
+        && : > "$_EXTRAS_ROLLBACK_DIR/lock"; }; then
+        ui_error "Could not write rollback state — not armed, nothing changed."
+        rm -rf "$_EXTRAS_ROLLBACK_DIR"
+        return 1
+    fi
 
     local i=0 existed backup inferred
     for f in "${files[@]}"; do
@@ -402,9 +481,13 @@ arm_timed_rollback() {
     printf '%s\n' "${uniq[@]}" > "$_EXTRAS_ROLLBACK_DIR/services.txt"
 
     local arm_id="$(date +%s)-$$-$RANDOM"
-    echo "$arm_id" > "$_EXTRAS_ROLLBACK_DIR/arm_id"
-    date '+%Y-%m-%d %H:%M:%S' > "$_EXTRAS_ROLLBACK_DIR/armed_at"
-    echo $(( $(date +%s) + seconds )) > "$_EXTRAS_ROLLBACK_DIR/deadline"
+    if ! { echo "$arm_id" > "$_EXTRAS_ROLLBACK_DIR/arm_id" \
+        && date '+%Y-%m-%d %H:%M:%S' > "$_EXTRAS_ROLLBACK_DIR/armed_at" \
+        && echo $(( $(date +%s) + seconds )) > "$_EXTRAS_ROLLBACK_DIR/deadline"; }; then
+        ui_error "Could not write rollback state — not armed, nothing changed."
+        rm -rf "$_EXTRAS_ROLLBACK_DIR"
+        return 1
+    fi
     _extras_write_rollback_script || { rm -rf "$_EXTRAS_ROLLBACK_DIR"; return 1; }
 
     # Start the timer BOTH ways: systemd-run survives logout, nohup+sleep
@@ -418,11 +501,12 @@ arm_timed_rollback() {
         echo "$unit" > "$_EXTRAS_ROLLBACK_DIR/unit"
         timer_ok=1
     fi
-    if nohup bash -c 'sleep "$1"; shift; exec "$@"' _ "$seconds" \
+    # Spawn in a subshell that closes the lock fd first (see _extras_with_lock).
+    if ( [ -n "${_EXTRAS_LOCK_FD:-}" ] && eval "exec ${_EXTRAS_LOCK_FD}>&-" 2>/dev/null
+         nohup bash -c 'sleep "$1"; shift; exec "$@"' _ "$seconds" \
                /bin/bash "$_EXTRAS_ROLLBACK_DIR/rollback.sh" "$arm_id" \
-               >> "$_EXTRAS_ROLLBACK_DIR/rollback.log" 2>&1 & then
-        echo "$!" > "$_EXTRAS_ROLLBACK_DIR/pid"
-        disown 2>/dev/null || true
+               >> "$_EXTRAS_ROLLBACK_DIR/rollback.log" 2>&1 &
+         echo "$!" > "$_EXTRAS_ROLLBACK_DIR/pid" ); then
         timer_ok=1
     fi
     if [ "$timer_ok" -ne 1 ]; then
@@ -438,7 +522,8 @@ arm_timed_rollback() {
 
 # confirm_timed_rollback — the change is good; cancel the timer and keep
 # the backups as undo points in changes.log.
-confirm_timed_rollback() {
+confirm_timed_rollback() { _extras_with_lock _extras_confirm_timed_rollback "$@"; }
+_extras_confirm_timed_rollback() {
     local state="$_EXTRAS_ROLLBACK_DIR"
     if [ ! -d "$state" ]; then
         ui_error "No timed rollback is armed."
@@ -465,18 +550,21 @@ confirm_timed_rollback() {
         local unit; unit="$(cat "$state/unit")"
         systemctl stop "$unit.timer" "$unit.service" 2>/dev/null || true
     fi
-    if [ -r "$state/pid" ]; then
-        kill "$(cat "$state/pid")" 2>/dev/null || true
-    fi
+    _extras_kill_timer_pid "$state/pid"
     # Keep backups as undo points.
-    local keep="$_EXTRAS_UNDO_DIR/timed-$(date +%Y%m%d-%H%M%S)-$$"
+    local keep="$_EXTRAS_UNDO_DIR/timed-$(date +%Y%m%d-%H%M%S)-$$-$RANDOM$RANDOM"
     mkdir -p "$_EXTRAS_UNDO_DIR" && chmod 700 "$_EXTRAS_UNDO_DIR" 2>/dev/null
     if mv "$state/backups" "$keep" 2>/dev/null; then
         local backup original existed
         while IFS="$(printf '\t')" read -r backup original existed; do
             [ "$existed" = "1" ] || continue
-            mrm_record_change "Timed-rollback backup" "$keep/$(basename "$backup")" "$original" || true
+            _extras_record_change "Timed-rollback backup" "$keep/$(basename "$backup")" "$original" || true
         done < "$state/manifest.tsv"
+    fi
+    if [ -d "$state/backups" ]; then
+        ui_warning "Confirmed, but backups could not be kept for Undo."
+        rm -rf "$state"
+        return 0
     fi
     rm -rf "$state"
     ui_success "Confirmed — timed rollback cancelled. Backups kept for Undo."
@@ -494,8 +582,13 @@ timed_rollback_status() {
         ui_kv_state "Timed rollback" bad "Rolled back" "see $state/rollback.log"
         return 2
     fi
+    if [ -e "$state/confirmed" ]; then
+        ui_kv_state "Timed rollback" ok "Confirmed" "timer cancelled"
+        return 0
+    fi
     local deadline now left
     deadline="$(cat "$state/deadline" 2>/dev/null || echo 0)"
+    case "$deadline" in ''|*[!0-9]*) deadline=0 ;; esac
     now="$(date +%s)"
     left=$(( deadline - now ))
     [ "$left" -lt 0 ] && left=0
@@ -537,12 +630,12 @@ extras_safety_menu() {
                 done
                 echo ""
                 ui_ask choice "Number to undo (0 = cancel)"
-                if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "${#_EXTRAS_CH_LINE[@]}" ]; then
+                if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "${#choice}" -gt 6 ] || [ "$((10#$choice))" -lt 1 ] || [ "$((10#$choice))" -gt "${#_EXTRAS_CH_LINE[@]}" ]; then
                     [ "$choice" = "0" ] || ui_error "Invalid number."
                     ui_pause
                     continue
                 fi
-                idx=$((choice - 1))
+                idx=$((10#$choice - 1))
                 if ui_confirm "Restore ${_EXTRAS_CH_ORIGINAL[$idx]} from the backup of ${_EXTRAS_CH_TIME[$idx]}?"; then
                     if _extras_undo_one "$idx"; then
                         _extras_remove_change_lines "${_EXTRAS_CH_LINE[$idx]}"

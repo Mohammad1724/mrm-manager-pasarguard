@@ -47,13 +47,15 @@ OPT_FAIL2BAN_JAIL="/etc/fail2ban/jail.local"
 
 # ─── Change recording / backups (Undo support) ──────────────────────────────
 
-# _opt_log_change ACTION DETAILS [BACKUP_PATH]
+# _opt_log_change ACTION DETAILS [BACKUP_PATH] [ORIGINAL_PATH]
+# Format matches extras_safety.sh Undo: TIME|DESCRIPTION|BACKUP|ORIGINAL
 _opt_log_change() {
-    local ACTION="$1" DETAILS="$2" BACKUP="${3:-none}"
+    local ACTION="$1" DETAILS="$2" BACKUP="${3:-none}" ORIGINAL="${4:-}"
+    DETAILS="${DETAILS//|/ }"; DETAILS="${DETAILS//$'\n'/ }"
     mkdir -p "$(dirname "$MRM_CHANGES_LOG")" "$MRM_CHANGE_BACKUP_DIR" 2>/dev/null || return 1
     chmod 700 "$MRM_CHANGE_BACKUP_DIR" 2>/dev/null || true
-    printf '%s|%s|%s|backup=%s\n' \
-        "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$ACTION" "$DETAILS" "$BACKUP" \
+    printf '%s|%s: %s|%s|%s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$ACTION" "$DETAILS" "$BACKUP" "$ORIGINAL" \
         >> "$MRM_CHANGES_LOG" 2>/dev/null || return 1
     chmod 600 "$MRM_CHANGES_LOG" 2>/dev/null || true
     return 0
@@ -90,7 +92,8 @@ _opt_require_root() {
 # _opt_ssh_ports — current SSH listening port(s), space separated.
 _opt_ssh_ports() {
     local PORTS=""
-    if command -v sshd >/dev/null 2>&1; then
+    PORTS="$(ss -tlnpH 2>/dev/null | awk '$0 ~ /sshd/ {n=split($4,a,":"); print a[n]}' | sort -u | tr '\n' ' ')"
+    if [ -z "${PORTS// }" ] && command -v sshd >/dev/null 2>&1; then
         PORTS="$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | sort -u | tr '\n' ' ')"
     fi
     if [ -z "${PORTS// }" ] && [ -r /etc/ssh/sshd_config ]; then
@@ -102,7 +105,7 @@ _opt_ssh_ports() {
 
 _opt_apt_install() {
     # _opt_apt_install PKG... — non-interactive install, honest result.
-    DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" >/dev/null 2>&1
+    DEBIAN_FRONTEND=noninteractive timeout 600 apt-get -o DPkg::Lock::Timeout=120 install -y "$@" >/dev/null 2>&1
 }
 
 # ─── Safe level pieces ──────────────────────────────────────────────────────
@@ -123,8 +126,8 @@ opt_enable_bbr() {
         ui_error "This kernel has no BBR module — skipped (current: $CUR_CC)"
         return 1
     fi
-    BACKUP="$(_opt_backup_file "$OPT_SYSCTL_BBR")"
-    _opt_log_change "bbr" "prev_cc=$CUR_CC prev_qdisc=$CUR_QDISC file=$OPT_SYSCTL_BBR" "$BACKUP" || {
+    BACKUP="$(_opt_backup_file "$OPT_SYSCTL_BBR")" || { ui_error "Backup failed — aborted."; return 1; }
+    _opt_log_change "bbr" "prev_cc=$CUR_CC prev_qdisc=$CUR_QDISC file=$OPT_SYSCTL_BBR" "$BACKUP" "$OPT_SYSCTL_BBR" || {
         ui_error "Could not record the change — aborted, nothing changed."
         return 1
     }
@@ -137,7 +140,8 @@ opt_enable_bbr() {
         ui_success "BBR + fq enabled (persistent via $OPT_SYSCTL_BBR)"
         return 0
     fi
-    ui_error "BBR did not take effect — check: sysctl net.ipv4.tcp_congestion_control"
+    if [ "$BACKUP" != "none" ] && [ -f "$BACKUP" ]; then cp -a "$BACKUP" "$OPT_SYSCTL_BBR"; else rm -f "$OPT_SYSCTL_BBR"; fi
+    ui_error "BBR did not take effect — persistent file reverted."
     return 1
 }
 
@@ -183,8 +187,8 @@ opt_unattended_upgrades() {
             return 1
         }
     fi
-    BACKUP="$(_opt_backup_file "$OPT_UNATTENDED_CONF")"
-    _opt_log_change "unattended-upgrades" "security updates on, automatic reboot OFF, file=$OPT_UNATTENDED_CONF" "$BACKUP" || return 1
+    BACKUP="$(_opt_backup_file "$OPT_UNATTENDED_CONF")" || { ui_error "Backup failed — aborted."; return 1; }
+    _opt_log_change "unattended-upgrades" "security updates on, automatic reboot OFF, file=$OPT_UNATTENDED_CONF" "$BACKUP" "$OPT_UNATTENDED_CONF" || return 1
     cat > "$OPT_UNATTENDED_CONF" <<'EOF'
 // Managed by MRM Manager: security updates only, never reboot on its own.
 Unattended-Upgrade::Allowed-Origins {
@@ -194,7 +198,10 @@ Unattended-Upgrade::Automatic-Reboot "false";
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
-    systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
+    if [ $? -ne 0 ] || ! apt-config dump 2>/dev/null | grep -q 'APT::Periodic::Unattended-Upgrade "1"'; then
+        ui_error "Could not write/verify $OPT_UNATTENDED_CONF"
+        return 1
+    fi
     systemctl enable --now apt-daily-upgrade.timer >/dev/null 2>&1 || true
     ui_success "Automatic security updates on (no automatic reboot)"
     return 0
@@ -205,22 +212,26 @@ opt_log_caps() {
     local BACKUP RC=0
     # Journal: vacuum now + persistent cap.
     mkdir -p "$(dirname "$OPT_JOURNALD_CONF")" 2>/dev/null
-    BACKUP="$(_opt_backup_file "$OPT_JOURNALD_CONF")"
-    _opt_log_change "log-caps" "journal cap 200M/14d file=$OPT_JOURNALD_CONF" "$BACKUP" || return 1
-    printf '[Journal]\nSystemMaxUse=200M\nMaxRetentionSec=14day\n' > "$OPT_JOURNALD_CONF" || RC=1
-    systemctl restart systemd-journald >/dev/null 2>&1 || true
-    journalctl --vacuum-size=200M --vacuum-time=14d >/dev/null 2>&1 || true
-    ui_success "Journal logs capped at 200M / 14 days"
+    BACKUP="$(_opt_backup_file "$OPT_JOURNALD_CONF")" || { ui_error "Backup failed — aborted."; return 1; }
+    _opt_log_change "log-caps" "journal cap 200M/14d file=$OPT_JOURNALD_CONF" "$BACKUP" "$OPT_JOURNALD_CONF" || return 1
+    if printf '[Journal]\nSystemMaxUse=200M\nMaxRetentionSec=14day\n' > "$OPT_JOURNALD_CONF"; then
+        systemctl restart systemd-journald >/dev/null 2>&1 || true
+        journalctl --vacuum-size=200M --vacuum-time=14d >/dev/null 2>&1 || true
+        ui_success "Journal logs capped at 200M / 14 days"
+    else
+        ui_error "Could not write $OPT_JOURNALD_CONF"
+        RC=1
+    fi
 
     # Docker: cap container log rotation in daemon.json. Docker is NOT
     # restarted here — that would disconnect every user; the cap applies
     # on the next Docker restart.
     if command -v docker >/dev/null 2>&1; then
         local DAEMON_JSON="/etc/docker/daemon.json"
-        BACKUP="$(_opt_backup_file "$DAEMON_JSON")"
+        BACKUP="$(_opt_backup_file "$DAEMON_JSON")" || { ui_error "Backup failed — aborted."; return 1; }
         if [ -s "$DAEMON_JSON" ] && ! grep -q '"log-driver"' "$DAEMON_JSON"; then
             if command -v python3 >/dev/null 2>&1; then
-                _opt_log_change "log-caps" "docker log rotation 10m x3 file=$DAEMON_JSON" "$BACKUP" || return 1
+                _opt_log_change "log-caps" "docker log rotation 10m x3 file=$DAEMON_JSON" "$BACKUP" "$DAEMON_JSON" || return 1
                 if python3 - "$DAEMON_JSON" <<'PY'
 import json, sys
 path = sys.argv[1]
@@ -228,8 +239,11 @@ with open(path) as f:
     cfg = json.load(f)
 cfg["log-driver"] = "json-file"
 cfg.setdefault("log-opts", {}).update({"max-size": "10m", "max-file": "3"})
-with open(path, "w") as f:
+import os, tempfile
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".")
+with os.fdopen(fd, "w") as f:
     json.dump(cfg, f, indent=2)
+os.replace(tmp, path)
 PY
                 then
                     ui_success "Docker container logs capped at 10m x3 (applies on next Docker restart)"
@@ -242,15 +256,13 @@ PY
             fi
         elif [ ! -s "$DAEMON_JSON" ]; then
             mkdir -p /etc/docker 2>/dev/null
-            _opt_log_change "log-caps" "docker log rotation 10m x3 file=$DAEMON_JSON" "$BACKUP" || return 1
+            _opt_log_change "log-caps" "docker log rotation 10m x3 file=$DAEMON_JSON" "$BACKUP" "$DAEMON_JSON" || return 1
             printf '{\n  "log-driver": "json-file",\n  "log-opts": { "max-size": "10m", "max-file": "3" }\n}\n' > "$DAEMON_JSON" \
                 && ui_success "Docker container logs capped at 10m x3 (applies on next Docker restart)" \
                 || RC=1
         else
             ui_success "Docker log rotation already configured"
         fi
-        # Dangling images only — never touches running containers/volumes.
-        docker image prune -f >/dev/null 2>&1 || true
     fi
     return $RC
 }
@@ -296,20 +308,23 @@ opt_fail2ban() {
         _opt_log_change "fail2ban" "apt install fail2ban" "none" || return 1
         _opt_apt_install fail2ban || { ui_error "Could not install fail2ban"; return 1; }
     fi
-    BACKUP="$(_opt_backup_file "$OPT_FAIL2BAN_JAIL")"
-    _opt_log_change "fail2ban" "sshd jail ports=$PORTS maxretry=5 bantime=1h file=$OPT_FAIL2BAN_JAIL" "$BACKUP" || return 1
+    BACKUP="$(_opt_backup_file "$OPT_FAIL2BAN_JAIL")" || { ui_error "Backup failed — aborted."; return 1; }
+    _opt_log_change "fail2ban" "sshd jail ports=$PORTS maxretry=5 bantime=1h file=$OPT_FAIL2BAN_JAIL" "$BACKUP" "$OPT_FAIL2BAN_JAIL" || return 1
+    local CLIENT_IP="${SSH_CONNECTION%% *}"
     cat > "$OPT_FAIL2BAN_JAIL" <<EOF
 # Managed by MRM Manager
 [sshd]
 enabled = true
+ignoreip = 127.0.0.1/8 ::1 ${CLIENT_IP}
 port = ${PORTS// /,}
 backend = systemd
 maxretry = 5
 findtime = 10m
 bantime = 1h
 EOF
-    if systemctl enable --now fail2ban >/dev/null 2>&1 \
-        && fail2ban-client ping >/dev/null 2>&1; then
+    if systemctl enable fail2ban >/dev/null 2>&1 \
+        && systemctl restart fail2ban >/dev/null 2>&1 \
+        && fail2ban-client status sshd >/dev/null 2>&1; then
         ui_success "Fail2Ban active for SSH (5 tries → 1h ban)"
         return 0
     fi
@@ -323,8 +338,8 @@ opt_ufw() {
     PORTS="$(_opt_ssh_ports)"
     ui_warning "UFW will deny all incoming traffic except what is allowed below."
     ui_note "SSH port(s) $PORTS are allowed FIRST, before UFW is enabled."
-    LISTENING="$(ss -tlnH 2>/dev/null | awk '{print $4}' | sed 's/.*://' | sort -un | tr '\n' ' ')"
-    [ -n "${LISTENING// }" ] && ui_note "Currently listening TCP ports: $LISTENING"
+    LISTENING="$(ss -tulnH 2>/dev/null | awk '$5 !~ /^127\./ && $5 !~ /^\[::1\]/ {proto=($1=="udp"?"udp":"tcp"); n=split($5,a,":"); print a[n]"/"proto}' | sort -u | tr '\n' ' ')"
+    [ -n "${LISTENING// }" ] && ui_note "Currently listening public ports: $LISTENING"
     if ! ui_confirm_word "YES" "Enable UFW firewall?"; then
         ui_cancelled
         return 1
@@ -345,8 +360,8 @@ opt_ufw() {
     done
     if [ -n "${LISTENING// }" ] && ui_confirm "Also allow the currently listening ports ($LISTENING)?" y; then
         for P in $LISTENING; do
-            case " $PORTS " in *" $P "*) continue ;; esac
-            ufw allow "$P/tcp" comment 'MRM existing service' >/dev/null 2>&1 || true
+            case " $PORTS " in *" ${P%/*} "*) [ "${P#*/}" = "tcp" ] && continue ;; esac
+            ufw allow "$P" comment 'MRM existing service' >/dev/null 2>&1 || ui_warning "Could not allow $P"
         done
         _opt_log_change "ufw" "also allowed listening ports: $LISTENING" "none" || true
     fi
@@ -389,7 +404,7 @@ opt_level_safe() {
     else
         ui_warning "Safe level applied with $FAIL failed item(s) — see above"
     fi
-    return 0
+    [ "$FAIL" -eq 0 ]
 }
 
 opt_level_balanced() {
@@ -400,10 +415,11 @@ opt_level_balanced() {
         ui_cancelled
         return 1
     fi
-    opt_level_safe
+    local RC=0
+    opt_level_safe || RC=1
     echo ""
-    opt_fail2ban
-    return 0
+    opt_fail2ban || RC=1
+    return $RC
 }
 
 # ─── DNS benchmark ──────────────────────────────────────────────────────────
@@ -493,8 +509,8 @@ opt_dns_benchmark() {
         return 0
     fi
     local BACKUP
-    BACKUP="$(_opt_backup_file /etc/resolv.conf)"
-    _opt_log_change "dns" "set nameserver $PICK_IP ($PICK_NAME), was symlink/file backed up" "$BACKUP" || {
+    BACKUP="$(_opt_backup_file /etc/resolv.conf)" || { ui_error "Backup failed — aborted."; return 1; }
+    _opt_log_change "dns" "set nameserver $PICK_IP ($PICK_NAME), was symlink/file backed up" "$BACKUP" "/etc/resolv.conf" || {
         ui_error "Could not record the change — aborted, nothing changed."
         return 1
     }
@@ -503,11 +519,18 @@ opt_dns_benchmark() {
         ui_note "Undo restores the symlink from the recorded backup."
         rm -f /etc/resolv.conf || { ui_error "Could not replace /etc/resolv.conf"; return 1; }
     fi
-    printf '# Managed by MRM Manager (DNS benchmark)\nnameserver %s\n' "$PICK_IP" > /etc/resolv.conf || {
+    local FALLBACK_IP=""
+    for LINE in "${SORTED[@]}"; do
+        local CAND_IP; CAND_IP="$(printf '%s' "$LINE" | cut -d'|' -f3)"
+        [ "$CAND_IP" != "$PICK_IP" ] && { FALLBACK_IP="$CAND_IP"; break; }
+    done
+    { printf '# Managed by MRM Manager (DNS benchmark)\nnameserver %s\n' "$PICK_IP"
+      [ -n "$FALLBACK_IP" ] && printf 'nameserver %s\n' "$FALLBACK_IP"
+    } > /etc/resolv.conf || {
         ui_error "Could not write /etc/resolv.conf"
         return 1
     }
-    if dig +time=3 +tries=1 example.com A >/dev/null 2>&1; then
+    if dig +time=3 +tries=1 +short example.com A 2>/dev/null | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
         ui_success "DNS set to $PICK_NAME ($PICK_IP) and verified"
     else
         ui_warning "DNS written, but a test query failed — check connectivity; backup: $BACKUP"
@@ -531,7 +554,7 @@ opt_mtu() {
     done
     echo ""
     ui_ask IFACE "Interface" "$DEFAULT_IFACE"
-    if [ -z "$IFACE" ] || [ ! -d "/sys/class/net/$IFACE" ]; then
+    if ! [[ "$IFACE" =~ ^[A-Za-z0-9_.-]+$ ]] || [ ! -d "/sys/class/net/$IFACE" ]; then
         ui_error "Unknown interface: $IFACE"
         return 1
     fi
@@ -553,6 +576,12 @@ opt_mtu() {
     fi
     _opt_log_change "mtu" "iface=$IFACE prev_mtu=$CUR new_mtu=$NEW" "none" || return 1
     if ip link set dev "$IFACE" mtu "$NEW" 2>/dev/null; then
+        local GW; GW="$(ip route show default dev "$IFACE" 2>/dev/null | awk '{print $3; exit}')"
+        if [ -n "$GW" ] && ! ping -c 2 -W 2 -I "$IFACE" "$GW" >/dev/null 2>&1; then
+            ip link set dev "$IFACE" mtu "$CUR" 2>/dev/null
+            ui_error "Gateway $GW unreachable after MTU change — reverted to $CUR."
+            return 1
+        fi
         ui_success "$IFACE MTU is now $(cat "/sys/class/net/$IFACE/mtu" 2>/dev/null)"
         ui_note "This lasts until reboot; make it permanent in netplan if it helps."
         return 0
