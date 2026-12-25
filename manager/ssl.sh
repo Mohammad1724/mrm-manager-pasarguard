@@ -2970,17 +2970,18 @@ ssl_menu() {
         local -a certs=()
         mapfile -t certs < <(discover_all_certificates 2>/dev/null)
         if [[ ${#certs[@]} -gt 0 ]]; then
-            local min_days=99999 min_dom="" c source domain cert_path days status
+            local min_days=99999 min_dom="" crit=0 c source domain cert_path days status
             for c in "${certs[@]}"; do
                 IFS='|' read -r source domain cert_path days status <<< "$c"
                 if [[ "$days" =~ ^-?[0-9]+$ && "$days" -lt "$min_days" ]]; then min_days=$days; min_dom=$domain; fi
+                case "$status" in CRITICAL|EXPIRED|BROKEN) crit=$((crit + 1)) ;; esac
             done
             if [[ $min_days -le -999 ]]; then
                 ui_kv_state "Certificates" bad "${#certs[@]} found · broken" "$min_dom"
             elif [[ $min_days -lt 0 ]]; then
                 ui_kv_state "Certificates" bad "${#certs[@]} found · EXPIRED $(( -min_days ))d ago" "$min_dom"
             elif [[ $min_days -le $EXPIRY_CRITICAL_DAYS ]]; then
-                ui_kv_state "Certificates" bad "${#certs[@]} found · expires in ${min_days}d" "$min_dom"
+                ui_kv_state "Certificates" bad "${#certs[@]} found · $crit critical" "$min_dom"
             elif [[ $min_days -le $EXPIRY_WARNING_DAYS ]]; then
                 ui_kv_state "Certificates" warn "${#certs[@]} found · expires in ${min_days}d" "$min_dom"
             else
