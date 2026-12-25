@@ -7,7 +7,7 @@ INSTALL_DIR="/opt/mrm-manager"
 # verified against checksums.txt (integrity). install.sh itself is bootstrapped
 # via the README curl command and therefore cannot self-verify.
 REPO_BASE_URL="https://raw.githubusercontent.com/Mohammad1724/mrm-manager-pasarguard"
-REPO_REF="v1.5.18"
+REPO_REF="v1.5.19"
 MANAGER_REPO_URL="$REPO_BASE_URL/$REPO_REF"
 VERSION_REGISTRY_URL="$MANAGER_REPO_URL/versions.conf"
 CHECKSUMS_URL="$MANAGER_REPO_URL/checksums.txt"
@@ -165,9 +165,9 @@ ask_run_now() {
     # The countdown is drawn on stderr: the caller captures stdout for the answer,
     # so anything printed to stdout would never reach the operator.
     while [ "$LEFT" -gt 0 ]; do
-        printf '\r%s%s›%s %sRun MRM Manager now?%s %s[y/N]%s %s(%ss)%s ' \
+        printf '\r%s%s›%s %sRun MRM Manager now?%s %s[Y/n]%s %s(%ss)%s ' \
             "$PAD" "$CYAN" "$NC" "$TEXT" "$NC" "$DIM" "$NC" "$DIM" "$LEFT" "$NC" >&2
-        if read -t 1 -r ANS; then printf '\n' >&2; printf '%s' "$ANS"; return 0; fi
+        if read -t 1 -r ANS; then printf '\n' >&2; printf '%s' "${ANS:-$DEFAULT}"; return 0; fi
         LEFT=$((LEFT - 1))
     done
     printf '\n' >&2
@@ -257,7 +257,7 @@ rm -f "$VERSION_REGISTRY_FILE"
 
 # Fallback only if the registry answered but carried no version
 if [ -z "$MRM_VERSION" ]; then
-    MRM_VERSION="1.5.18"
+    MRM_VERSION="1.5.19"
     ui_warning "versions.conf answered without MRM_VERSION — assuming ${MRM_VERSION}"
 fi
 
@@ -476,7 +476,7 @@ cat > /usr/local/bin/mrm << 'EOF'
 #!/bin/bash
 if [[ "$1" == "--version" || "$1" == "-v" ]]; then
     [ -r /opt/mrm-manager/versions.conf ] && source /opt/mrm-manager/versions.conf
-    echo "MRM Manager ${MRM_VERSION:-$(cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.18")}"
+    echo "MRM Manager ${MRM_VERSION:-$(cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.19")}"
     exit 0
 fi
 exec bash /opt/mrm-manager/main.sh "$@"
@@ -515,7 +515,9 @@ echo ""
 
 # Safe read with fallback for non-interactive environments
 if [ -t 0 ]; then
-    RUN_NOW="$(ask_run_now 10 n)"
+    # MRM-048: default YES — installing means you want to run it; Enter
+    # or letting the countdown finish launches MRM Manager.
+    RUN_NOW="$(ask_run_now 10 y)"
 else
     RUN_NOW="n"
 fi
