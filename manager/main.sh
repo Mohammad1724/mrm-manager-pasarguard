@@ -55,11 +55,36 @@ mrm_usage() {
     echo ""
 }
 
+# Restart must never leave the panel down: if `up` fails after `down`,
+# retry once and report honestly with the recovery command.
+mrm_restart_panel() {
+    [ -n "${PANEL_DIR:-}" ] && [ -d "$PANEL_DIR" ] || return 1
+    if (cd "$PANEL_DIR" && docker compose down && docker compose up -d); then
+        return 0
+    fi
+    ui_warning "Restart hit a problem — trying to bring the panel back up…"
+    if (cd "$PANEL_DIR" && docker compose up -d); then
+        ui_warning "Panel is back up, but the restart itself reported an error"
+        return 0
+    fi
+    ui_error "Panel may be DOWN. Recover with:  cd $PANEL_DIR && docker compose up -d"
+    return 1
+}
+
 mrm_self_update() {
     # SECURITY: pinned-release update (MRM-001/MRM-012). Resolve the release
     # ref from versions.conf on main (parsed, never sourced), then download
     # install.sh from that exact ref — never from a mutable branch.
     local TMP_SCRIPT TMP_VERSION TMP_SUMS TARGET_REF=""
+    # Serialize with any running install/update (installer re-locks itself;
+    # the fd is closed right before exec so it cannot deadlock itself).
+    if command -v flock >/dev/null 2>&1 && [ ! -L /var/lock/mrm-manager-install.lock ]; then
+        exec 8>>/var/lock/mrm-manager-install.lock 2>/dev/null || true
+        if ! flock -n 8 2>/dev/null; then
+            ui_error "Another MRM install/update is already running — wait for it to finish."
+            return 1
+        fi
+    fi
     TMP_SCRIPT=$(mktemp /tmp/mrm-update.XXXXXX.sh)
     TMP_VERSION=$(mktemp /tmp/mrm-version.XXXXXX)
     TMP_SUMS=$(mktemp /tmp/mrm-sums.XXXXXX)
@@ -68,7 +93,7 @@ mrm_self_update() {
     ui_step 1 3 "Resolving latest release"
     # MRM-048: raw.githubusercontent caches for 5 minutes — without a
     # cache-buster, "update" right after a release reinstalls the old one.
-    if curl -fsSL --connect-timeout 10 --max-time 60 \
+    if curl -fsSL --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' --tlsv1.2 \
         "$MRM_REPO_RAW/main/versions.conf?t=$(date +%s)" -o "$TMP_VERSION" 2>/dev/null; then
         TARGET_REF="v$(grep -E '^MRM_VERSION=' "$TMP_VERSION" 2>/dev/null | head -1 | cut -d'"' -f2)"
     fi
@@ -84,9 +109,23 @@ mrm_self_update() {
         return 1
     fi
     ui_success "Latest release: ${TARGET_REF}  (installed: v${MRM_VERSION})"
+    # A downgrade must never be silent.
+    local TARGET_VERSION="${TARGET_REF#v}"
+    if [ "$TARGET_VERSION" != "$MRM_VERSION" ]; then
+        local _newest
+        _newest="$(printf '%s\n%s\n' "$MRM_VERSION" "$TARGET_VERSION" | sort -V | tail -1)"
+        if [ "$_newest" = "$MRM_VERSION" ]; then
+            ui_warning "DOWNGRADE: v${MRM_VERSION} -> ${TARGET_REF} — this installs an OLDER version."
+            if ! ui_confirm "Continue with the downgrade?" n; then
+                ui_cancelled
+                rm -f "$TMP_SCRIPT" "$TMP_SUMS"
+                return 1
+            fi
+        fi
+    fi
 
     ui_step 2 3 "Downloading installer for ${TARGET_REF}"
-    if ! curl -fsSL --connect-timeout 30 --max-time 120 \
+    if ! curl -fsSL --connect-timeout 30 --max-time 120 --proto '=https' --proto-redir '=https' --tlsv1.2 \
         "$MRM_REPO_RAW/${TARGET_REF}/install.sh" -o "$TMP_SCRIPT" 2>/dev/null; then
         ui_error "Failed to download install.sh (ref ${TARGET_REF})"
         rm -f "$TMP_SCRIPT" "$TMP_SUMS"
@@ -102,7 +141,7 @@ mrm_self_update() {
     # SHA-256 recorded for that exact tag, otherwise nothing is executed.
     ui_step 3 3 "Verifying installer checksum"
     local EXPECTED ACTUAL
-    if ! curl -fsSL --connect-timeout 30 --max-time 60 \
+    if ! curl -fsSL --connect-timeout 30 --max-time 60 --proto '=https' --proto-redir '=https' --tlsv1.2 \
         "$MRM_REPO_RAW/${TARGET_REF}/checksums.txt" -o "$TMP_SUMS" 2>/dev/null; then
         ui_error "Failed to download checksums.txt (ref ${TARGET_REF})"
         rm -f "$TMP_SCRIPT" "$TMP_SUMS"
@@ -120,6 +159,7 @@ mrm_self_update() {
     fi
     ui_success "Installer verified (sha256 ok) — starting update"
     echo ""
+    exec 8>&- 2>/dev/null || true
     exec bash "$TMP_SCRIPT"
 }
 
@@ -140,7 +180,7 @@ case "${1:-}" in
     temp-key) exec bash "$MRM_DIR/pg_health.sh" temp-key ;;
     restart)
         detect_active_panel >/dev/null 2>&1 || true
-        if [ -n "$PANEL_DIR" ] && (cd "$PANEL_DIR" && docker compose down && docker compose up -d); then
+        if mrm_restart_panel; then
             ui_success "Panel restarted successfully"
         else
             ui_error "Failed to restart panel at ${PANEL_DIR:-unknown}"
@@ -208,10 +248,17 @@ uninstall_mrm_manager() {
         /opt/mrm-manager|/usr/local/mrm-manager) ;;
         *) ui_error "Refusing to delete unexpected MRM_DIR: $MRM_DIR"; return 1 ;;
     esac
-    crontab -l 2>/dev/null | grep -v -E "mrm-manager|/usr/local/bin/mrm" | crontab - 2>/dev/null || true
+    if crontab -l >/dev/null 2>&1; then
+        crontab -l 2>/dev/null | grep -v -E "mrm-manager|/usr/local/bin/mrm" | crontab - 2>/dev/null \
+            || ui_warning "Could not rewrite the crontab — remove MRM lines manually (crontab -e)"
+    fi
     rm -f /etc/cron.d/ssl-auto-renew /etc/cron.d/mrm-* 2>/dev/null
     rm -rf "$MRM_DIR" /usr/local/bin/mrm 2>/dev/null
     echo ""
+    if [ -e "$MRM_DIR" ] || [ -e /usr/local/bin/mrm ]; then
+        ui_error "Removal incomplete — still present: $MRM_DIR /usr/local/bin/mrm"
+        return 1
+    fi
     ui_success "MRM Manager has been removed."
     echo ""
     exit 0
@@ -237,7 +284,7 @@ panel_menu() {
         ui_select OPT
         case "$OPT" in
             1)
-                if (cd "$PANEL_DIR" 2>/dev/null && docker compose down && docker compose up -d); then
+                if mrm_restart_panel; then
                     ui_success "Panel restarted"
                 else
                     ui_error "Restart failed — check that $PANEL_DIR contains a docker-compose.yml"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# MRM Backup - Database Module v1.5.26
+# MRM Backup - Database Module v1.5.27
 # SQLite/PostgreSQL/MySQL backup and restore
 # Includes live-safe export, cold copy, and probe detection
 
@@ -10,6 +10,77 @@
 # host-path checks alone silently miss the DB.
 # We ask the panel itself where its DB lives.
 # ==========================================
+
+
+# Safe tar extraction: reject absolute paths and ".." components BEFORE
+# extracting, and never preserve archive owner/permissions (a crafted archive
+# could otherwise plant setuid/root-owned files outside the restore dir).
+mrm_safe_extract_tar() {
+    local ARCHIVE="$1" DEST="$2" ENTRY
+    [ -n "$ARCHIVE" ] && [ -f "$ARCHIVE" ] && [ -n "$DEST" ] || return 1
+    mkdir -p "$DEST" || return 1
+    while IFS= read -r ENTRY; do
+        case "$ENTRY" in
+            /*|..|../*|*/..|*/../*)
+                log_backup "ERROR" "Refusing archive with unsafe path: $ENTRY"
+                return 1
+                ;;
+        esac
+    done <<EOF_ENTRIES
+$(tar -tzf "$ARCHIVE" 2>/dev/null)
+EOF_ENTRIES
+    # tar listing itself must have succeeded (empty/corrupt archive)
+    tar -tzf "$ARCHIVE" >/dev/null 2>&1 || return 1
+    tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE" -C "$DEST" 2>/dev/null
+}
+
+# Find the panel's DB container precisely: by compose SERVICE name first
+# (postgresql/timescaledb/postgres/timescale or mysql/mariadb, plus a generic
+# "db" service only when its image really is that engine), then by exact
+# compose container-name pattern. NEVER "first container containing
+# postgres/mysql" — that can be an exporter or another app's database, and
+# restore DROPs a database in whatever container this returns.
+# Usage: mrm_find_db_container postgres|mysql [all]   (all = include stopped)
+mrm_find_db_container() {
+    local TYPE="$1" ALL="${2:-}" SERVICES SVC CID IMG COMPOSE_FILE
+    case "$TYPE" in
+        postgres) SERVICES="postgresql timescaledb postgres timescale db" ;;
+        mysql)    SERVICES="mysql mariadb db" ;;
+        *) return 1 ;;
+    esac
+    COMPOSE_FILE="$(get_existing_compose_file panel 2>/dev/null || true)"
+    if [ -n "$COMPOSE_FILE" ] && [ -f "$COMPOSE_FILE" ]; then
+        local DECLARED
+        DECLARED="$(run_compose_file "$COMPOSE_FILE" config --services 2>/dev/null)"
+        for SVC in $SERVICES; do
+            printf '%s\n' "$DECLARED" | grep -qx "$SVC" || continue
+            if [ "$ALL" = "all" ]; then
+                CID="$(run_compose_file "$COMPOSE_FILE" ps -a -q "$SVC" 2>/dev/null | head -1)"
+            else
+                CID="$(run_compose_file "$COMPOSE_FILE" ps -q "$SVC" 2>/dev/null | head -1)"
+            fi
+            [ -n "$CID" ] || continue
+            if [ "$SVC" = "db" ]; then
+                IMG="$(docker inspect -f '{{.Config.Image}}' "$CID" 2>/dev/null)"
+                case "$TYPE:$IMG" in
+                    postgres:*postgres*|postgres:*timescale*|mysql:*mysql*|mysql:*mariadb*) ;;
+                    *) continue ;;
+                esac
+            fi
+            docker inspect -f '{{.Name}}' "$CID" 2>/dev/null | sed 's|^/||'
+            return 0
+        done
+    fi
+    # Fallback: exact compose-style container names only.
+    local PATTERN PS_ARGS=""
+    [ "$ALL" = "all" ] && PS_ARGS="-a"
+    if [ "$TYPE" = "postgres" ]; then
+        PATTERN='^(pasarguard-)?(postgresql|timescaledb|postgres|timescale)[-_]?[0-9]*$'
+    else
+        PATTERN='^(pasarguard-)?(mysql|mariadb)[-_]?[0-9]*$'
+    fi
+    docker ps $PS_ARGS --format '{{.Names}}' 2>/dev/null | grep -E "$PATTERN" | head -1
+}
 
 # Find the RUNNING panel container. Prefers the compose project, falls back to
 # a precise name/image match (must NOT match node containers like "pasarguard-node").
@@ -220,8 +291,7 @@ mrm_export_postgres() {
     local CONT INNER_PORT ERR_FILE
     # FIX: match official compose service names first (pasarguard-postgresql-1…),
     # not any container whose name merely contains "postgres" (MRM-049)
-    CONT=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(postgresql|timescaledb|postgres|timescale)[-_]?[0-9]*$' | head -1)
-    [ -z "$CONT" ] && CONT=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE "postgres|timescale" | head -1)
+    CONT="$(mrm_find_db_container postgres)"
     if [ -n "$CONT" ]; then
         # FIX: the panel connects through pgbouncer (6432) but inside the postgres
         # container the server itself listens on 5432 — dump the server directly (MRM-046)
@@ -239,11 +309,11 @@ mrm_export_postgres() {
         # (schema present, alembic_version empty -> panel crash-loop).
         # Objects are created by the importing user (= the panel DB user), which
         # is exactly what the panel needs.
-        if ! ( docker exec -e PGPASSWORD="$PASS" "$CONT" pg_dump -w --no-owner --no-privileges -U "$USER" -d "$DBNAME" > "$DEST" 2>"$ERR_FILE" \
+        if ! ( PGPASSWORD="$PASS" docker exec -e PGPASSWORD "$CONT" pg_dump -w --no-owner --no-privileges -U "$USER" -d "$DBNAME" > "$DEST" 2>"$ERR_FILE" \
                && mrm_pg_dump_ok "$DEST" ); then
             # Retry over TCP localhost in case the image has no unix socket
             log_backup "WARNING" "unix-socket pg_dump failed, retrying via 127.0.0.1:$INNER_PORT"
-            if ! ( docker exec -e PGPASSWORD="$PASS" "$CONT" pg_dump -w --no-owner --no-privileges -h 127.0.0.1 -p "$INNER_PORT" -U "$USER" -d "$DBNAME" > "$DEST" 2>"$ERR_FILE" \
+            if ! ( PGPASSWORD="$PASS" docker exec -e PGPASSWORD "$CONT" pg_dump -w --no-owner --no-privileges -h 127.0.0.1 -p "$INNER_PORT" -U "$USER" -d "$DBNAME" > "$DEST" 2>"$ERR_FILE" \
                    && mrm_pg_dump_ok "$DEST" ); then
                 log_backup "ERROR" "pg_dump via container failed: $(tail -n 3 "$ERR_FILE" 2>/dev/null | tr '\n' ' ')"
                 # FIX (MRM-108): never leave a partial dump behind — it could be
@@ -279,10 +349,9 @@ mrm_export_mysql() {
     local DEST="$1" HOST="$2" PORT="$3" USER="$4" PASS="$5" DBNAME="$6"
     local CONT
     # FIX: match official compose service names, not any "mysql/mariadb" container (MRM-049)
-    CONT=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(mysql|mariadb)[-_]?[0-9]*$' | head -1)
-    [ -z "$CONT" ] && CONT=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE "mysql|mariadb" | head -1)
+    CONT="$(mrm_find_db_container mysql)"
     if [ -n "$CONT" ]; then
-        if docker exec -e MYSQL_PWD="$PASS" "$CONT" mysqldump --connect-timeout=5 -h"$HOST" -P"$PORT" -u"$USER" "$DBNAME" 2>/dev/null > "$DEST" \
+        if MYSQL_PWD="$PASS" docker exec -e MYSQL_PWD "$CONT" mysqldump --connect-timeout=5 -h"$HOST" -P"$PORT" -u"$USER" "$DBNAME" 2>/dev/null > "$DEST" \
            && mrm_mysql_dump_ok "$DEST"; then
             return 0
         fi
@@ -322,7 +391,7 @@ mrm_backup_database() {
         PROBE="$(mrm_probe_database "$CONT")"
     fi
     TYPE="$(printf '%s' "$PROBE" | cut -d'|' -f1)"
-    log_backup "INFO" "Database probe: ${PROBE:-none}"
+    log_backup "INFO" "Database probe type: ${TYPE:-none}"  # never log probe payload (contains b64 password)
 
     if [ "$TYPE" = "sqlite" ]; then
         local SQLITE_PATH
@@ -501,23 +570,22 @@ mrm_sync_pg_role_password() {
     # statement MUST go through STDIN for -v interpolation to work.
     # :'usr' / :'pass' are safely quoted by psql itself, which also handles
     # passwords containing quotes/backslashes.
-    local EXISTS
+    local EXISTS ESC_PASS
     EXISTS="$(docker exec -i "$CONT" psql -w -U "$SU" -d postgres -tA -c "SELECT 1 FROM pg_roles WHERE rolname='$DB_USER';" 2>/dev/null)"
+    # Password goes through STDIN only (never -v pass= in argv, visible in ps).
+    # Role name is regex-validated above; password single-quotes are doubled.
+    ESC_PASS="${DB_PASS//\'/\'\'}"
     if [ "$EXISTS" = "1" ]; then
-        if ! docker exec -i "$CONT" psql -w -U "$SU" -d postgres -v ON_ERROR_STOP=1 \
-             -v usr="$DB_USER" -v pass="$DB_PASS" >/dev/null 2>&1 <<'SQL'
-ALTER ROLE :"usr" WITH LOGIN PASSWORD :'pass';
-SQL
+        if ! printf "ALTER ROLE \"%s\" WITH LOGIN PASSWORD '%s';\n" "$DB_USER" "$ESC_PASS" \
+             | docker exec -i "$CONT" psql -w -U "$SU" -d postgres -v ON_ERROR_STOP=1 >/dev/null 2>&1
         then
             log_backup "ERROR" "Could not ALTER ROLE $DB_USER - panel may fail with 'password authentication failed'"
             return 1
         fi
     else
         log_backup "INFO" "Role $DB_USER does not exist on this instance - creating it with the restored .env password"
-        if ! docker exec -i "$CONT" psql -w -U "$SU" -d postgres -v ON_ERROR_STOP=1 \
-             -v usr="$DB_USER" -v pass="$DB_PASS" >/dev/null 2>&1 <<'SQL'
-CREATE ROLE :"usr" WITH LOGIN PASSWORD :'pass';
-SQL
+        if ! printf "CREATE ROLE \"%s\" WITH LOGIN PASSWORD '%s';\n" "$DB_USER" "$ESC_PASS" \
+             | docker exec -i "$CONT" psql -w -U "$SU" -d postgres -v ON_ERROR_STOP=1 >/dev/null 2>&1
         then
             log_backup "ERROR" "Could not CREATE ROLE $DB_USER - panel may fail to connect"
             return 1
@@ -525,7 +593,7 @@ SQL
     fi
     # Prove the fix over the real auth path (TCP + password). Best-effort:
     # the server may not listen on 127.0.0.1 inside the container.
-    if docker exec -e PGPASSWORD="$DB_PASS" "$CONT" psql -w -h 127.0.0.1 -p 5432 -U "$DB_USER" -d postgres -c "SELECT 1;" >/dev/null 2>&1; then
+    if PGPASSWORD="$DB_PASS" docker exec -e PGPASSWORD "$CONT" psql -w -h 127.0.0.1 -p 5432 -U "$DB_USER" -d postgres -c "SELECT 1;" >/dev/null 2>&1; then
         log_backup "SUCCESS" "Verified: TCP login with the restored .env password works"
     else
         log_backup "INFO" "Role password ALTER applied (TCP verify skipped - server may not listen on 127.0.0.1:5432 inside the container)"
@@ -542,16 +610,16 @@ mrm_sync_mysql_user_password() {
     # Escape for a MySQL string literal (backslash first, then single quote)
     local ESC="${DB_PASS//\\/\\\\}"
     ESC="${ESC//\'/\\\'}"
-    if docker exec -e MYSQL_PWD="${ROOT_PASS:-}" "$CONT" mysql -uroot -e \
-        "ALTER USER '$DB_USER'@'%' IDENTIFIED BY '$ESC'; FLUSH PRIVILEGES;" >/dev/null 2>&1 \
-       || docker exec -e MYSQL_PWD="${ROOT_PASS:-}" "$CONT" mysql -uroot -e \
-        "SET PASSWORD FOR '$DB_USER'@'%' = PASSWORD('$ESC'); FLUSH PRIVILEGES;" >/dev/null 2>&1; then
+    if printf "ALTER USER '%s'@'%%' IDENTIFIED BY '%s'; FLUSH PRIVILEGES;\n" "$DB_USER" "$ESC" \
+         | MYSQL_PWD="${ROOT_PASS:-}" docker exec -i -e MYSQL_PWD "$CONT" mysql -uroot >/dev/null 2>&1 \
+       || printf "SET PASSWORD FOR '%s'@'%%' = PASSWORD('%s'); FLUSH PRIVILEGES;\n" "$DB_USER" "$ESC" \
+         | MYSQL_PWD="${ROOT_PASS:-}" docker exec -i -e MYSQL_PWD "$CONT" mysql -uroot >/dev/null 2>&1; then
         :
     else
         log_backup "ERROR" "Could not sync MySQL user password - panel may fail to authenticate (check MYSQL_ROOT_PASSWORD in .env)"
         return 1
     fi
-    if docker exec -e MYSQL_PWD="$DB_PASS" "$CONT" mysql -h127.0.0.1 -u"$DB_USER" -e "SELECT 1;" >/dev/null 2>&1; then
+    if MYSQL_PWD="$DB_PASS" docker exec -e MYSQL_PWD "$CONT" mysql -h127.0.0.1 -u"$DB_USER" -e "SELECT 1;" >/dev/null 2>&1; then
         log_backup "SUCCESS" "Verified: TCP login with the restored .env password works"
     fi
     return 0
@@ -596,7 +664,7 @@ mrm_rollback_db_from_safety() {
     [ -n "$SAFETY_TAR" ] && [ -f "$SAFETY_TAR" ] || return 1
     local RD SDB
     RD="$(mktemp -d /tmp/mrm_rollback.XXXXXX)" || return 1
-    if ! tar -xzf "$SAFETY_TAR" -C "$RD" 2>/dev/null; then
+    if ! mrm_safe_extract_tar "$SAFETY_TAR" "$RD"; then
         rm -rf "$RD"; return 1
     fi
     SDB="$(find "$RD" -type f -name 'current_db_backup' 2>/dev/null | head -1)"
@@ -624,15 +692,15 @@ mrm_rollback_db_from_safety() {
         RB_ADMIN="$(mrm_pg_instance_superuser "$DB_CONT")"
         docker exec -i "$DB_CONT" psql -w -U "$RB_ADMIN" -d postgres -c "SELECT 1;" >/dev/null 2>&1 || RB_ADMIN="$DB_USER"
         if [ -n "$DB_CONT" ] && [[ "$DB_NAME" =~ ^[A-Za-z0-9_]+$ ]]; then
-            docker exec -e PGPASSWORD="$DB_PASS" "$DB_CONT" psql -w -U "$RB_ADMIN" -d postgres -c \
+            PGPASSWORD="$DB_PASS" docker exec -e PGPASSWORD "$DB_CONT" psql -w -U "$RB_ADMIN" -d postgres -c \
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$DB_NAME' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
-            if docker exec -e PGPASSWORD="$DB_PASS" "$DB_CONT" psql -w -U "$RB_ADMIN" -d postgres -c "DROP DATABASE IF EXISTS \"$DB_NAME\" WITH (FORCE);" >/dev/null 2>&1 \
-               && docker exec -e PGPASSWORD="$DB_PASS" "$DB_CONT" psql -w -U "$RB_ADMIN" -d postgres -c "CREATE DATABASE \"$DB_NAME\" OWNER \"$DB_USER\";" >/dev/null 2>&1; then
+            if PGPASSWORD="$DB_PASS" docker exec -e PGPASSWORD "$DB_CONT" psql -w -U "$RB_ADMIN" -d postgres -c "DROP DATABASE IF EXISTS \"$DB_NAME\" WITH (FORCE);" >/dev/null 2>&1 \
+               && PGPASSWORD="$DB_PASS" docker exec -e PGPASSWORD "$DB_CONT" psql -w -U "$RB_ADMIN" -d postgres -c "CREATE DATABASE \"$DB_NAME\" OWNER \"$DB_USER\";" >/dev/null 2>&1; then
                 mrm_sync_pg_role_password "$DB_CONT" "$DB_USER" "$DB_PASS" >/dev/null 2>&1 || true
                 mrm_pg_ensure_extensions "$DB_CONT" "$RB_ADMIN" "$DB_NAME" "$SDB"
-                if docker exec -i -e PGPASSWORD="$DB_PASS" "$DB_CONT" psql -w -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" < "$SDB" >"$RD/import.log" 2>&1; then
+                if PGPASSWORD="$DB_PASS" docker exec -i -e PGPASSWORD "$DB_CONT" psql -w -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" < "$SDB" >"$RD/import.log" 2>&1; then
                     local ROWS
-                    ROWS="$(docker exec -e PGPASSWORD="$DB_PASS" "$DB_CONT" psql -w -tA -U "$DB_USER" -d "$DB_NAME" -c "SELECT count(*) FROM alembic_version;" 2>/dev/null)"
+                    ROWS="$(PGPASSWORD="$DB_PASS" docker exec -e PGPASSWORD "$DB_CONT" psql -w -tA -U "$DB_USER" -d "$DB_NAME" -c "SELECT count(*) FROM alembic_version;" 2>/dev/null)"
                     if [ "$ROWS" = "1" ]; then
                         ROLL_OK=true
                     else

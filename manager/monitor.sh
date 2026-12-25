@@ -17,7 +17,8 @@ BACKUP_DIR="/root/mrm-backups"
 TG_CONFIG="/root/.mrm_telegram"
 MONITOR_CONFIG="/opt/mrm-manager/monitor.conf"
 MONITOR_LOG="/var/log/mrm-monitor.log"
-MONITOR_STATE="/tmp/mrm-monitor-state"
+MONITOR_STATE="${MONITOR_STATE:-/tmp/mrm-monitor-state}"
+MONITOR_LOCK="${MONITOR_LOCK:-/tmp/mrm-monitor.lock}"
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 
 init_monitor_logging() {
@@ -37,84 +38,127 @@ log_monitor() {
     fi
 }
 
-build_telegram_proxy_args() {
-    local PROXY="$1"
-    local PROXY_STR AUTH HOSTPORT
+_curl_config_escape() {
+    local VALUE="$1"
+    VALUE="${VALUE//\\/\\\\}"
+    VALUE="${VALUE//\"/\\\"}"
+    VALUE="${VALUE//$'\n'/}"
+    VALUE="${VALUE//$'\r'/}"
+    printf '%s' "$VALUE"
+}
+
+# Send through a curl config on stdin. The bot token is part of the URL and
+# proxy credentials are secrets, so neither may appear in curl's argv (ps).
+_telegram_curl() {
+    local TK="$1" CH="$2" PROXY="$3" MESSAGE="$4" PARSE_MODE="${5:-}"
+    local PROXY_URL="" PROXY_USER="" REST AUTH HOSTPORT
+    local -a PARSE_ARGS=()
+    [ -n "$PARSE_MODE" ] && PARSE_ARGS=(--data-urlencode "parse_mode=$PARSE_MODE")
     if [[ "$PROXY" == socks5://* ]]; then
-        PROXY_STR="${PROXY#socks5://}"
-        if [[ "$PROXY_STR" == *"@"* ]]; then
-            AUTH="${PROXY_STR%@*}"
-            HOSTPORT="${PROXY_STR##*@}"
-            printf '%s\n' "--socks5-hostname" "$HOSTPORT" "-U" "$AUTH"
+        REST="${PROXY#socks5://}"
+        if [[ "$REST" == *"@"* ]]; then
+            AUTH="${REST%@*}"
+            HOSTPORT="${REST##*@}"
+            PROXY_URL="socks5h://$HOSTPORT"
+            PROXY_USER="$AUTH"
         else
-            printf '%s\n' "--socks5-hostname" "$PROXY_STR"
+            PROXY_URL="socks5h://$REST"
         fi
     elif [[ "$PROXY" == http://* || "$PROXY" == https://* ]]; then
-        # FIX: http(s) proxies were silently ignored (same as MRM-074) — MRM-081
-        printf '%s\n' "--proxy" "$PROXY"
+        PROXY_URL="$PROXY"
     fi
+    {
+        printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$(_curl_config_escape "$TK")"
+        [ -n "$PROXY_URL" ] && printf 'proxy = "%s"\n' "$(_curl_config_escape "$PROXY_URL")"
+        [ -n "$PROXY_USER" ] && printf 'proxy-user = "%s"\n' "$(_curl_config_escape "$PROXY_USER")"
+    } | curl -4 -s -m 30 --config - -X POST \
+        --data-urlencode "chat_id=$CH" \
+        --data-urlencode "text=$MESSAGE" \
+        "${PARSE_ARGS[@]}" 2>&1
 }
 
 send_telegram_alert() {
     local MESSAGE="$1"
     local TK CH PROXY RESULT
-    local -a CURL_PROXY_ARGS=()
     if [ ! -f "$TG_CONFIG" ]; then return 1; fi
-    # FIX: anchor keys so comments/similar keys can never shadow the real
-    # values (same as MRM-072 in telegram.sh) — MRM-081
-    TK=$(grep "^TG_TOKEN=" "$TG_CONFIG" 2>/dev/null | cut -d'=' -f2 | tr -d '"')
-    CH=$(grep "^TG_CHAT=" "$TG_CONFIG" 2>/dev/null | cut -d'=' -f2 | tr -d '"')
-    PROXY=$(grep "^TG_PROXY=" "$TG_CONFIG" 2>/dev/null | cut -d'=' -f2 | tr -d '"')
-    mapfile -t CURL_PROXY_ARGS < <(build_telegram_proxy_args "$PROXY")
+    # Anchor keys and keep any '=' inside token/proxy values.
+    TK=$(grep "^TG_TOKEN=" "$TG_CONFIG" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d '"')
+    CH=$(grep "^TG_CHAT=" "$TG_CONFIG" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d '"')
+    PROXY=$(grep "^TG_PROXY=" "$TG_CONFIG" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d '"')
     if [ -z "$TK" ] || [ -z "$CH" ]; then return 1; fi
 
-    RESULT=$(curl -4 -s -m 30 "${CURL_PROXY_ARGS[@]}" -X POST "https://api.telegram.org/bot$TK/sendMessage" \
-        --data-urlencode "chat_id=$CH" \
-        --data-urlencode "text=$MESSAGE" \
-        --data-urlencode "parse_mode=Markdown" 2>&1)
+    RESULT="$(_telegram_curl "$TK" "$CH" "$PROXY" "$MESSAGE" "Markdown")"
     if ! echo "$RESULT" | grep -q '"ok":true'; then
-        # FIX: Markdown parsing can fail on _ / * / [ in hostnames or process
-        # output (Telegram 400 "can't parse entities") and the alert would be
-        # lost — retry as plain text (MRM-082)
-        RESULT=$(curl -4 -s -m 30 "${CURL_PROXY_ARGS[@]}" -X POST "https://api.telegram.org/bot$TK/sendMessage" \
-            --data-urlencode "chat_id=$CH" \
-            --data-urlencode "text=$MESSAGE" 2>&1)
+        # Markdown can fail on _ / * / [ in hostnames or process output;
+        # retry as plain text so the alert is not lost.
+        RESULT="$(_telegram_curl "$TK" "$CH" "$PROXY" "$MESSAGE")"
     fi
     if echo "$RESULT" | grep -q '"ok":true'; then
         log_monitor "INFO" "Alert sent: $(echo "$MESSAGE" | head -1)"
         return 0
     else
-        log_monitor "ERROR" "Failed to send alert: $RESULT"
+        # Never log a response verbatim if a proxy/API error echoes secrets.
+        RESULT="${RESULT//$TK/[redacted]}"
+        [ -n "$PROXY" ] && RESULT="${RESULT//$PROXY/[redacted]}"
+        log_monitor "ERROR" "Failed to send alert: ${RESULT:0:300}"
         return 1
     fi
 }
 
+# Print the ID of a running container whose image repository is exactly
+# pasarguard/<kind> (official Docker Hub prefixes and tags/digests allowed).
+# Substring matches such as pasarguard/panel-exporter never count.
+_mrm_exact_container_id() {
+    local KIND="$1"
+    timeout 20 docker ps --format '{{.ID}}|{{.Image}}' 2>/dev/null | awk -F'|' -v kind="$KIND" '
+        {
+            image=$2
+            sub(/@.*/, "", image)
+            # Strip a tag only from the final path component.
+            n=split(image, parts, "/")
+            sub(/:.*/, "", parts[n])
+            image=parts[1]
+            for (i=2; i<=n; i++) image=image "/" parts[i]
+            if (image == "pasarguard/" kind ||
+                image == "docker.io/pasarguard/" kind ||
+                image == "index.docker.io/pasarguard/" kind) {
+                print $1; exit
+            }
+        }'
+}
+
+_mrm_compose_exact_image() {
+    local COMPOSE_FILE="$1" KIND="$2" IDS
+    IDS="$(timeout 20 docker compose -f "$COMPOSE_FILE" ps --status running -q 2>/dev/null)"
+    [ -n "$IDS" ] || return 1
+    # Container IDs are hex; word splitting is intentional.
+    # shellcheck disable=SC2086
+    timeout 20 docker inspect --format '{{.Config.Image}}' $IDS 2>/dev/null | awk -v kind="$KIND" '
+        {
+            image=$0; sub(/@.*/, "", image)
+            n=split(image, parts, "/"); sub(/:.*/, "", parts[n])
+            image=parts[1]; for (i=2; i<=n; i++) image=image "/" parts[i]
+            if (image == "pasarguard/" kind ||
+                image == "docker.io/pasarguard/" kind ||
+                image == "index.docker.io/pasarguard/" kind) found=1
+        }
+        END { exit(found ? 0 : 1) }'
+}
+
 get_panel_status() {
-    if [ -z "$PANEL_DIR" ]; then
+    if [ -z "${PANEL_DIR:-}" ]; then
         if declare -f detect_active_panel >/dev/null 2>&1; then detect_active_panel >/dev/null 2>&1; fi
     fi
-    local COMPOSE_FILE
+    local COMPOSE_FILE=""
     if declare -f get_panel_compose_file >/dev/null 2>&1; then
         COMPOSE_FILE="$(get_panel_compose_file 2>/dev/null || true)"
     fi
-    if [ -n "$COMPOSE_FILE" ]; then
-        # MRM-050: the PANEL service itself, not any container (DB up != panel up)
-        if timeout 20 docker compose -f "$COMPOSE_FILE" ps --status running --services 2>/dev/null | grep -qx "pasarguard"; then
-            echo "up"
-        else
-            echo "down"
-        fi
+    if [ -n "$COMPOSE_FILE" ] && { timeout 20 docker compose -f "$COMPOSE_FILE" ps --status running --services 2>/dev/null | grep -qx "pasarguard" || _mrm_compose_exact_image "$COMPOSE_FILE" panel; }; then
+        echo "up"
+    elif [ -z "$COMPOSE_FILE" ] && [ -n "$(_mrm_exact_container_id panel)" ]; then
+        echo "up"
     else
-        # FIX: match the official pasarguard/panel image (MRM-080) — a loose
-        # "grep -i pasarguard" counts pasarguard-node-1/exporter etc. as the
-        # panel AND never fires the panel-down alert (same class as MRM-045)
-        local PANEL_ID
-        PANEL_ID="$(docker ps --format '{{.ID}}|{{.Image}}' 2>/dev/null | awk -F'|' '$2 ~ /^pasarguard\/panel(:|$)/ {print $1; exit}')"
-        if [ -n "$PANEL_ID" ]; then
-            echo "up"
-        else
-            echo "down"
-        fi
+        echo "down"
     fi
 }
 
@@ -149,24 +193,30 @@ get_ram_info() {
 
 should_alert() {
     local ALERT_TYPE="$1"
-    # FIX: cooldown from monitor.conf (was hardcoded 3600) — MRM-079
     local COOLDOWN="${COOLDOWN_SECONDS:-3600}"
     local STATE_FILE="$MONITOR_STATE/$ALERT_TYPE"
-    mkdir -p "$MONITOR_STATE"
-    
+    mkdir -p "$MONITOR_STATE" 2>/dev/null || return 1
+    [[ "$COOLDOWN" =~ ^[0-9]+$ ]] || COOLDOWN=3600
+
     if [ -f "$STATE_FILE" ]; then
-        local LAST
+        local LAST NOW DIFF
         LAST=$(cat "$STATE_FILE" 2>/dev/null || echo 0)
-        local NOW
+        [[ "$LAST" =~ ^[0-9]+$ ]] || LAST=0
         NOW=$(date +%s)
-        local DIFF=$((NOW - LAST))
-        if [ "$DIFF" -lt "$COOLDOWN" ]; then
+        DIFF=$((NOW - LAST))
+        if [ "$DIFF" -ge 0 ] && [ "$DIFF" -lt "$COOLDOWN" ]; then
             return 1  # Don't alert, cooldown
         fi
     fi
-    # Update state
-    date +%s > "$STATE_FILE"
+    # Deliberately do not write state here: cooldown starts only after a
+    # successful send (mark_alert_sent), so a failed alert is retried.
     return 0
+}
+
+mark_alert_sent() {
+    local ALERT_TYPE="$1"
+    mkdir -p "$MONITOR_STATE" 2>/dev/null || return 1
+    date +%s > "$MONITOR_STATE/$ALERT_TYPE"
 }
 
 clear_alert_state() {
@@ -185,14 +235,15 @@ get_node_status() {
     if declare -f get_node_compose_file >/dev/null 2>&1; then
         COMPOSE_FILE="$(get_node_compose_file 2>/dev/null || true)"
     fi
-    if [ -n "$COMPOSE_FILE" ]; then
-        if timeout 20 docker compose -f "$COMPOSE_FILE" ps --status running --services 2>/dev/null | grep -qE '^(node|pasarguard-node)$'; then echo "up"; else echo "down"; fi
-    elif docker ps --format '{{.Image}}' 2>/dev/null | grep -qE '^pasarguard/node(:|$)'; then
+    if [ -n "$COMPOSE_FILE" ] && { timeout 20 docker compose -f "$COMPOSE_FILE" ps --status running --services 2>/dev/null | grep -qE '^(node|pasarguard-node)$' || _mrm_compose_exact_image "$COMPOSE_FILE" node; }; then
+        echo "up"
+    elif [ -z "$COMPOSE_FILE" ] && [ -n "$(_mrm_exact_container_id node)" ]; then
         echo "up"
     else
         echo "down"
     fi
 }
+
 # Status of whichever service lives here (up | down | none)
 get_service_status() {
     case "$(get_service_role)" in
@@ -202,7 +253,7 @@ get_service_status() {
     esac
 }
 
-check_and_alert() {
+_check_and_alert_locked() {
     local PANEL_STATUS DISK_USAGE CPU_USAGE RAM_PERCENT ROLE SERVICE_LABEL
     # FIX: monitor.conf used to be write-only — its values had NO effect.
     # Load it now so ENABLED / thresholds / cooldown actually apply (MRM-079)
@@ -247,7 +298,7 @@ check_and_alert() {
 🔧 Action: Auto-restarting...
 
 ${SERVICE_LABEL} container is not running. MRM will try to restart."
-            send_telegram_alert "$MSG"
+            if send_telegram_alert "$MSG"; then mark_alert_sent "panel_down"; fi
             # Try auto-restart
             if [ -n "$SVC_DIR" ] && [ -d "$SVC_DIR" ] && [ -n "$SVC_COMPOSE" ]; then
                 (cd "$SVC_DIR" && docker compose up -d) >/dev/null 2>&1
@@ -282,7 +333,7 @@ Commands:
 • docker system prune -af
 • rm /root/mrm-backups/*.tar.gz old
 • journalctl --vacuum-time=7d"
-            send_telegram_alert "$MSG"
+            if send_telegram_alert "$MSG"; then mark_alert_sent "disk_critical"; fi
         fi
     elif [ "${CHECK_DISK:-true}" = "true" ] && [ "$DISK_USAGE" -ge "${DISK_THRESHOLD_WARN:-85}" ] 2>/dev/null; then
         if should_alert "disk_warn"; then
@@ -294,7 +345,7 @@ Commands:
 💾 Disk Usage: ${DISK_USAGE}% (Free: $FREE)
 ⏰ $(date '+%Y-%m-%d %H:%M:%S')
 ℹ️ Warning - Consider cleaning up soon."
-            send_telegram_alert "$MSG"
+            if send_telegram_alert "$MSG"; then mark_alert_sent "disk_warn"; fi
         fi
     else
         clear_alert_state "disk_critical"
@@ -317,7 +368,7 @@ Commands:
 
 Top processes:
 \`$TOP_PROC\`"
-            send_telegram_alert "$MSG"
+            if send_telegram_alert "$MSG"; then mark_alert_sent "cpu_high"; fi
         fi
     else
         clear_alert_state "cpu_high"
@@ -334,11 +385,31 @@ Top processes:
 🧠 RAM Usage: ${RAM_PERCENT}% ($RAM_INFO)
 ⏰ $(date '+%Y-%m-%d %H:%M:%S')
 ℹ️ Check for memory leaks or high traffic."
-            send_telegram_alert "$MSG"
+            if send_telegram_alert "$MSG"; then mark_alert_sent "ram_high"; fi
         fi
     else
         clear_alert_state "ram_high"
     fi
+}
+
+check_and_alert() {
+    if ! command -v flock >/dev/null 2>&1; then
+        log_monitor "ERROR" "flock is not available — monitor check skipped to avoid overlapping runs"
+        return 1
+    fi
+    mkdir -p "$(dirname "$MONITOR_LOCK")" 2>/dev/null || return 1
+    local LOCK_FD RC
+    exec {LOCK_FD}>"$MONITOR_LOCK" || return 1
+    if ! flock -n "$LOCK_FD"; then
+        log_monitor "INFO" "Another monitor check is already running — skipped"
+        exec {LOCK_FD}>&-
+        return 0
+    fi
+    _check_and_alert_locked
+    RC=$?
+    flock -u "$LOCK_FD" 2>/dev/null || true
+    exec {LOCK_FD}>&-
+    return "$RC"
 }
 
 setup_monitor_config() {

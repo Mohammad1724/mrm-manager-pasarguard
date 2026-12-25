@@ -1,5 +1,5 @@
 #!/bin/bash
-# MRM Manager offline.sh — OFFLINE / IRAN MODE v1.5.26
+# MRM Manager offline.sh — OFFLINE / IRAN MODE v1.5.27
 # Iran-friendly APT/Docker mirrors and local (tarball) PasarGuard installs.
 # Safe handling of sources.list.d: third-party repos are always preserved.
 
@@ -103,6 +103,12 @@ offline_extract_local_bundle() {
     local ARCHIVE="$1" PREFIX="$2" TMP_DIR
     [ -f "$ARCHIVE" ] || return 1
     TMP_DIR=$(mktemp -d "/tmp/${PREFIX}.XXXXXX" 2>/dev/null) || return 1
+    # Reject absolute / parent-escaping members before extracting as root.
+    if tar -tzf "$ARCHIVE" 2>/dev/null | grep -qE '^(/|\.\./|.*/\.\./|.*/\.\.$)'; then
+        ui_error "Archive contains unsafe paths — refusing to extract"
+        rm -rf "$TMP_DIR"
+        return 1
+    fi
     tar -xzf "$ARCHIVE" -C "$TMP_DIR" >/dev/null 2>&1 || {
         rm -rf "$TMP_DIR"
         return 1
@@ -146,27 +152,33 @@ offline_is_known_docker_mirror() {
 
 offline_test_apt_mirror() {
     local MIRROR="$1" CODENAME="$2" HTTP_CODE
-    HTTP_CODE=$(curl -L -o /dev/null -s --connect-timeout 5 --max-time 10 -w '%{http_code}' "${MIRROR}/dists/${CODENAME}/Release" 2>/dev/null || echo 000)
+    HTTP_CODE=$(curl -L -o /dev/null -s --connect-timeout 5 --max-time 10 --proto '=http,https' --proto-redir '=http,https' -w '%{http_code}' "${MIRROR}/dists/${CODENAME}/Release" 2>/dev/null || echo 000)
     [ "$HTTP_CODE" = "200" ]
 }
 
 offline_test_docker_mirror() {
     local MIRROR="$1" HTTP_CODE
-    HTTP_CODE=$(curl -L -o /dev/null -s --connect-timeout 5 --max-time 10 -w '%{http_code}' "${MIRROR}/v2/" 2>/dev/null || echo 000)
+    HTTP_CODE=$(curl -L -o /dev/null -s --connect-timeout 5 --max-time 10 --proto '=http,https' --proto-redir '=http,https' -w '%{http_code}' "${MIRROR}/v2/" 2>/dev/null || echo 000)
     [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "401" ]
 }
 
 offline_create_backup() {
     local BACKUP_DIR
     mkdir -p "$OFFLINE_BACKUP_ROOT" || return 1
-    BACKUP_DIR="$OFFLINE_BACKUP_ROOT/$(date +%Y%m%d_%H%M%S)"
+    chmod 700 "$OFFLINE_BACKUP_ROOT" 2>/dev/null || true
+    # Unique even within the same second; a merged backup is a false backup.
+    BACKUP_DIR="$(mktemp -d "$OFFLINE_BACKUP_ROOT/$(date +%Y%m%d_%H%M%S).XXXXXX")" || return 1
     mkdir -p "$BACKUP_DIR/apt/sources.list.d" "$BACKUP_DIR/docker" || return 1
-    [ -f /etc/apt/sources.list ] && cp -a /etc/apt/sources.list "$BACKUP_DIR/apt/sources.list" 2>/dev/null || true
-    [ -d /etc/apt/sources.list.d ] && cp -a /etc/apt/sources.list.d/. "$BACKUP_DIR/apt/sources.list.d/" 2>/dev/null || true
+    if [ -f /etc/apt/sources.list ]; then
+        cp -a /etc/apt/sources.list "$BACKUP_DIR/apt/sources.list" 2>/dev/null || return 1
+    fi
+    if [ -d /etc/apt/sources.list.d ]; then
+        cp -a /etc/apt/sources.list.d/. "$BACKUP_DIR/apt/sources.list.d/" 2>/dev/null || return 1
+    fi
     if [ -f /etc/docker/daemon.json ]; then
-        cp -a /etc/docker/daemon.json "$BACKUP_DIR/docker/daemon.json" 2>/dev/null || true
+        cp -a /etc/docker/daemon.json "$BACKUP_DIR/docker/daemon.json" 2>/dev/null || return 1
     else
-        touch "$BACKUP_DIR/docker/daemon.json.absent"
+        touch "$BACKUP_DIR/docker/daemon.json.absent" || return 1
     fi
     printf '%s\n' "$BACKUP_DIR"
 }
@@ -180,7 +192,7 @@ offline_restore_backup_dir() {
         ui_error "Backup directory is empty or invalid — restore aborted to avoid data loss"
         return 1
     fi
-    mkdir -p /etc/apt/sources.list.d /etc/docker
+    mkdir -p /etc/apt/sources.list.d /etc/docker || return 1
     if [ -f "$BACKUP_DIR/apt/sources.list" ]; then
         cp "$BACKUP_DIR/apt/sources.list" /etc/apt/sources.list || return 1
     elif [ -f /etc/apt/sources.list ] && grep -q "Managed by MRM" /etc/apt/sources.list 2>/dev/null; then
@@ -191,23 +203,41 @@ offline_restore_backup_dir() {
     fi
     # SECURITY: Backup third-party repos before destructive rm
     local THIRD_PARTY_BACKUP
-    THIRD_PARTY_BACKUP="/tmp/mrm-third-party-backup-$(date +%s)"
-    mkdir -p "$THIRD_PARTY_BACKUP"
-    cp -a /etc/apt/sources.list.d/. "$THIRD_PARTY_BACKUP/" 2>/dev/null || true
-    rm -rf /etc/apt/sources.list.d/* 2>/dev/null || true
-    if [ -d "$BACKUP_DIR/apt/sources.list.d" ]; then
-        cp -a "$BACKUP_DIR/apt/sources.list.d/." /etc/apt/sources.list.d/ 2>/dev/null || true
+    # mktemp, never a predictable /tmp name a pre-planted symlink can hijack.
+    THIRD_PARTY_BACKUP="$(mktemp -d /tmp/mrm-third-party-backup.XXXXXX)" || return 1
+    if ! cp -a /etc/apt/sources.list.d/. "$THIRD_PARTY_BACKUP/" 2>/dev/null; then
+        ui_error "Could not snapshot current repos — restore aborted before deleting anything"
+        rm -rf "$THIRD_PARTY_BACKUP"
+        return 1
     fi
+    find /etc/apt/sources.list.d -mindepth 1 -delete 2>/dev/null || true
+    if [ -d "$BACKUP_DIR/apt/sources.list.d" ]; then
+        if ! cp -a "$BACKUP_DIR/apt/sources.list.d/." /etc/apt/sources.list.d/ 2>/dev/null; then
+            ui_error "Restore copy failed — putting the previous repos back"
+            find /etc/apt/sources.list.d -mindepth 1 -delete 2>/dev/null || true
+            cp -a "$THIRD_PARTY_BACKUP/." /etc/apt/sources.list.d/ 2>/dev/null || true
+            rm -rf "$THIRD_PARTY_BACKUP"
+            return 1
+        fi
+    fi
+    rm -rf "$THIRD_PARTY_BACKUP"
     if [ -f "$BACKUP_DIR/docker/daemon.json" ]; then
         cp "$BACKUP_DIR/docker/daemon.json" /etc/docker/daemon.json || return 1
     elif [ -f "$BACKUP_DIR/docker/daemon.json.absent" ]; then
         rm -f /etc/docker/daemon.json 2>/dev/null || true
     fi
-    apt-get update >/dev/null 2>&1 || true
-    if command -v docker >/dev/null 2>&1; then
-        systemctl restart docker >/dev/null 2>&1 || true
+    local RC=0
+    if ! apt-get -o DPkg::Lock::Timeout=120 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update >/dev/null 2>&1; then
+        ui_error "Files restored, but apt-get update failed — check the mirror/network"
+        RC=1
     fi
-    return 0
+    if command -v docker >/dev/null 2>&1; then
+        if ! systemctl restart docker >/dev/null 2>&1; then
+            ui_error "Files restored, but docker restart failed — restart it manually"
+            RC=1
+        fi
+    fi
+    return $RC
 }
 
 offline_latest_backup_dir() {
@@ -218,7 +248,7 @@ offline_latest_backup_dir() {
 offline_apply_apt_mirror() {
     local MIRROR="$1" BACKUP_DIR="$2" CODENAME UPDATE_OK=false
     local TMP_THIRD
-    TMP_THIRD="/tmp/mrm-third-party-$(date +%s)"
+    TMP_THIRD="$(mktemp -d /tmp/mrm-third-party.XXXXXX)" || return 1
     CODENAME="$(offline_get_codename)"
     [ -n "$CODENAME" ] || return 1
     [ -d "$BACKUP_DIR" ] || {
@@ -226,19 +256,18 @@ offline_apply_apt_mirror() {
         return 1
     }
 
-    mkdir -p /etc/apt/sources.list.d
-    mkdir -p "$TMP_THIRD"
+    mkdir -p /etc/apt/sources.list.d || { rm -rf "$TMP_THIRD"; return 1; }
 
     # FIXED: Save third-party repos (docker, nginx, etc) that are NOT ubuntu official
     for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
         [ -f "$f" ] || continue
         # If file contains docker, nginx, certbot, nodesource, etc and NOT ubuntu archive, it's third-party
         if grep -qiE "docker|nginx|certbot|nodesource|yarn|postgresql|timescale" "$f" 2>/dev/null; then
-            cp -a "$f" "$TMP_THIRD/" 2>/dev/null
+            cp -a "$f" "$TMP_THIRD/" 2>/dev/null || { ui_error "Could not preserve third-party repo $f — aborting"; rm -rf "$TMP_THIRD"; return 1; }
         elif ! grep -qiE "ubuntu\.com|archive\.ubuntu|security\.ubuntu|ports\.ubuntu" "$f" 2>/dev/null; then
             # File that doesn't contain ubuntu - likely third party
             if grep -qiE "deb " "$f" 2>/dev/null; then
-                cp -a "$f" "$TMP_THIRD/" 2>/dev/null
+                cp -a "$f" "$TMP_THIRD/" 2>/dev/null || { ui_error "Could not preserve third-party repo $f — aborting"; rm -rf "$TMP_THIRD"; return 1; }
             fi
         fi
     done
@@ -254,22 +283,34 @@ offline_apply_apt_mirror() {
     # If no ubuntu files found in sources.list.d, clear directory only if it was ubuntu-only
     # But to stay safe, if we have ubuntu.com in main sources.list, we will overwrite it
 
-    cat > /etc/apt/sources.list <<EOF
+    if ! cat > /etc/apt/sources.list <<EOF
 # Managed by MRM Manager (Iran/Offline Mode)
 deb ${MIRROR} ${CODENAME} main restricted universe multiverse
 deb ${MIRROR} ${CODENAME}-updates main restricted universe multiverse
 deb ${MIRROR} ${CODENAME}-backports main restricted universe multiverse
 deb ${MIRROR} ${CODENAME}-security main restricted universe multiverse
 EOF
+    then
+        ui_error "Could not write /etc/apt/sources.list — restoring the previous configuration"
+        rm -rf "$TMP_THIRD"
+        offline_restore_backup_dir "$BACKUP_DIR" >/dev/null 2>&1 || true
+        return 1
+    fi
 
     # Restore third-party repos
     if [ -n "$(ls -A "$TMP_THIRD" 2>/dev/null)" ]; then
-        cp -a "$TMP_THIRD"/* /etc/apt/sources.list.d/ 2>/dev/null || true
-        ui_success "Third-party repos preserved: $(ls "$TMP_THIRD" | tr '\n' ' ')"
+        if cp -a "$TMP_THIRD"/. /etc/apt/sources.list.d/ 2>/dev/null; then
+            ui_success "Third-party repos preserved: $(ls "$TMP_THIRD" | tr '\n' ' ')"
+        else
+            ui_error "Could not restore third-party repos — restoring the previous configuration"
+            rm -rf "$TMP_THIRD"
+            offline_restore_backup_dir "$BACKUP_DIR" >/dev/null 2>&1 || true
+            return 1
+        fi
     fi
     rm -rf "$TMP_THIRD"
 
-    if apt-get update >/dev/null 2>&1; then
+    if apt-get -o DPkg::Lock::Timeout=120 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update >/dev/null 2>&1; then
         UPDATE_OK=true
     fi
 
@@ -283,7 +324,7 @@ EOF
 
 offline_apply_docker_mirror() {
     local MIRROR="$1" BACKUP_DIR="$2"
-    mkdir -p /etc/docker
+    mkdir -p /etc/docker || return 1
     if ! python3 - <<PYEOF
 import json
 path = "/etc/docker/daemon.json"
@@ -594,7 +635,8 @@ offline_install_panel_local() {
         return
     fi
     ui_step 2 2 "Running the local PasarGuard installation"
-    if printf '%b' "$RESPONSES" | pasarguard "${COMMAND_ARGS[@]}"; then
+    printf '%b' "$RESPONSES" | pasarguard "${COMMAND_ARGS[@]}"
+    if [ "${PIPESTATUS[1]:-1}" -eq 0 ]; then
         echo ""
         ui_success "PasarGuard installed from the local archive"
     else
@@ -654,7 +696,8 @@ offline_install_node_local() {
         return
     fi
     ui_step 2 2 "Running the local PgNode installation"
-    if printf '%b' "$RESPONSES" | pg-node install -y; then
+    printf '%b' "$RESPONSES" | pg-node install -y
+    if [ "${PIPESTATUS[1]:-1}" -eq 0 ]; then
         echo ""
         ui_success "PgNode installed from the local archive"
     else

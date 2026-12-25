@@ -64,7 +64,10 @@ ensure_nginx_installed() {
     local NEED_STOP_PANEL=false
     if ss -tlnp 2>/dev/null | grep -qE ':80 |:443 '; then
         NEED_STOP_PANEL=true
-        cd "$PANEL_DIR" && docker compose stop 2>/dev/null || true
+        if ! (cd "$PANEL_DIR" && docker compose stop >/dev/null 2>&1); then
+            log_msg err "Could not stop the panel to free ports 80/443 — nginx install aborted"
+            return 1
+        fi
         sleep 2
     fi
 
@@ -265,15 +268,14 @@ _apply_subscription_url_db() {
             PASS="$(mrm_b64dec "$PASS" 2>/dev/null)"
             # FIX: precise compose-name match first (MRM-064); bare grep could
             # pick an unrelated postgres container and update the WRONG DB
-            PGC="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(postgresql|timescaledb|postgres|timescale)[-_]?[0-9]*$' | head -1)"
-            [ -z "$PGC" ] && PGC="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE 'postgres|timescale' | head -1)"
+            PGC="$(mrm_find_db_container postgres)"
             [ -z "$PGC" ] && return 1
             # FIX (MRM-109): psql -c must be completely parsable by the server and
             # does NOT interpolate :'var' variables — the old -c query was sent
             # verbatim and ALWAYS failed with a syntax error. Interpolation only
             # works on STDIN, so run the UPDATE through a here-document.
             # Attempt 1: exactly where the panel connects (may be a pooler like pgbouncer)
-            if docker exec -i -e PGPASSWORD="$PASS" "$PGC" psql -w -v ON_ERROR_STOP=1 \
+            if PGPASSWORD="$PASS" docker exec -i -e PGPASSWORD "$PGC" psql -w -v ON_ERROR_STOP=1 \
                  -h "$HOST" -p "$PORT" -U "$USER" -d "$DB" -v url_prefix="$SUB_URL" >/dev/null 2>&1 <<'SQL'
 UPDATE settings SET subscription = (jsonb_set(subscription::jsonb, '{url_prefix}', to_jsonb(:'url_prefix'::text), true))::json WHERE id = (SELECT id FROM settings ORDER BY id LIMIT 1);
 SQL
@@ -282,7 +284,7 @@ SQL
             fi
             # Attempt 2: direct local postgres inside the container
             if [ "$HOST" != "127.0.0.1" ] || [ "$PORT" != "5432" ]; then
-                if docker exec -i -e PGPASSWORD="$PASS" "$PGC" psql -w -v ON_ERROR_STOP=1 \
+                if PGPASSWORD="$PASS" docker exec -i -e PGPASSWORD "$PGC" psql -w -v ON_ERROR_STOP=1 \
                      -h 127.0.0.1 -p 5432 -U "$USER" -d "$DB" -v url_prefix="$SUB_URL" >/dev/null 2>&1 <<'SQL'
 UPDATE settings SET subscription = (jsonb_set(subscription::jsonb, '{url_prefix}', to_jsonb(:'url_prefix'::text), true))::json WHERE id = (SELECT id FROM settings ORDER BY id LIMIT 1);
 SQL
@@ -297,13 +299,12 @@ SQL
             IFS='|' read -r _ HOST PORT USER PASS DB <<< "$PROBE"
             PASS="$(mrm_b64dec "$PASS" 2>/dev/null)"
             # FIX: precise compose-name match first (MRM-064)
-            MYSQLC="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(mysql|mariadb)[-_]?[0-9]*$' | head -1)"
-            [ -z "$MYSQLC" ] && MYSQLC="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE 'mysql|mariadb' | head -1)"
+            MYSQLC="$(mrm_find_db_container mysql)"
             [ -z "$MYSQLC" ] && return 1
             ESC="${SUB_URL//\'/\'\'}"
             # MySQL forbids selecting the same table in a subquery — nest it.
-            docker exec -e MYSQL_PWD="$PASS" "$MYSQLC" mysql -h"$HOST" -P"$PORT" -u"$USER" "$DB" \
-                -e "UPDATE settings SET subscription = JSON_SET(subscription, '\$.url_prefix', '$ESC') WHERE id = (SELECT id FROM (SELECT id FROM settings ORDER BY id LIMIT 1) t);" >/dev/null 2>&1
+            printf "UPDATE settings SET subscription = JSON_SET(subscription, '\\$.url_prefix', '%s') WHERE id = (SELECT id FROM (SELECT id FROM settings ORDER BY id LIMIT 1) t);\n" "$ESC" \
+                | MYSQL_PWD="$PASS" docker exec -i -e MYSQL_PWD "$MYSQLC" mysql -h"$HOST" -P"$PORT" -u"$USER" "$DB" >/dev/null 2>&1
             ;;
         sqlite)
             local DBFILE ESC

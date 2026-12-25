@@ -3,7 +3,7 @@
 # Main backup logic: export DB, backup files, create archive, send to Telegram
 
 # ==========================================
-# Backup v1.5.26
+# Backup v1.5.27
 # ==========================================
 do_backup() {
     local MODE="${1:-manual}"
@@ -296,7 +296,7 @@ Auto Restore (Recommended):
    - Apply smart fixes
 
 Manual Restore (if needed):
-1. Extract: tar -xzf MRM-*.tar.gz -C /tmp/
+1. Extract: tar --no-same-owner --no-same-permissions -xzf MRM-*.tar.gz -C /tmp/
 2. Panel:
    cp /tmp/MRM_V1_*/panel/.env $PANEL_DIR/.env
    cp /tmp/MRM_V1_*/panel/*.yml $PANEL_DIR/
@@ -308,7 +308,6 @@ Manual Restore (if needed):
    cp -a /tmp/MRM_V1_*/node/certs/* /var/lib/pg-node/certs/
 5. Database PostgreSQL:
    DB_CONTAINER=\$(docker ps --format '{{.Names}}' | grep -xE 'pasarguard-(postgresql|timescaledb)-[0-9]+' | head -1)
-   [ -z "\$DB_CONTAINER" ] && DB_CONTAINER=\$(docker ps --format '{{.Names}}' | grep -iE "postgres|timescale" | head -1)
    gunzip -c /tmp/MRM_V1_*/database/db.sql.gz | docker exec -i "\$DB_CONTAINER" psql -U "\${DB_USER:-pasarguard}" -d "\${DB_NAME:-pasarguard}"
    (Use DB_USER/DB_NAME from /opt/pasarguard/.env — installs may use non-default names.)
    Or SQLite (PasarGuard v5 keeps it INSIDE the panel container at /code/db.sqlite3):

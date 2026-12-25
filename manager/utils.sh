@@ -16,9 +16,21 @@ if ! declare -f ui_header >/dev/null 2>&1; then
     unset _MRM_UI_CANDIDATE
 fi
 
+# An orphaned spinner keeps redrawing over the terminal after the process
+# dies. Kill it on exit/interrupt — main shell only (a subshell sourcing
+# utils must not kill the parent's spinner), and never override a trap a
+# module already installed.
+if [ "$$" = "${BASHPID:-$$}" ] && declare -f ui_spinner_stop >/dev/null 2>&1; then
+    if [ -z "$(trap -p EXIT)" ]; then
+        trap 'ui_spinner_stop' EXIT
+        trap 'ui_spinner_stop; exit 130' INT
+        trap 'ui_spinner_stop; exit 143' TERM
+    fi
+fi
+
 CONFIG_FILE="/opt/mrm-manager/panel.conf"
 MRM_VERSION_FILE="/opt/mrm-manager/VERSION"
-MRM_DEFAULT_VERSION="1.5.26"
+MRM_DEFAULT_VERSION="1.5.27"
 
 ensure_mrm_config_dir() {
     mkdir -p "$(dirname "$CONFIG_FILE")"
@@ -212,11 +224,22 @@ restart_service() {
         COMPOSE_FILE="$(get_panel_compose_file 2>/dev/null)"
         [ -z "$COMPOSE_FILE" ] && { ui_error "No compose file found in $PANEL_DIR"; return 1; }
         ui_note "Restarting panel service…"
-        # Restart only the panel service — down/up would also stop DB/helpers
+        # Restart only the panel service — down/up would also stop DB/helpers.
+        # Success means the service is actually running afterwards; a failed
+        # restart must not leave the panel down, so fall back to `up -d`.
         if (cd "$PANEL_DIR" && (docker compose restart panel 2>/dev/null || docker compose restart pasarguard 2>/dev/null || docker-compose restart panel 2>/dev/null || docker-compose restart pasarguard 2>/dev/null || docker compose restart 2>/dev/null || docker-compose restart 2>/dev/null)); then
-            return 0
+            if (cd "$PANEL_DIR" && docker compose ps --status running --services 2>/dev/null | grep -qxE 'panel|pasarguard'); then
+                return 0
+            fi
+            ui_warning "Restart reported ok but the panel is not running — starting it…"
         fi
-        ui_error "Panel restart failed"
+        if (cd "$PANEL_DIR" && (docker compose up -d pasarguard 2>/dev/null || docker compose up -d panel 2>/dev/null || docker compose up -d 2>/dev/null)); then
+            if (cd "$PANEL_DIR" && docker compose ps --status running --services 2>/dev/null | grep -qxE 'panel|pasarguard'); then
+                ui_warning "Panel is back up (restart itself had failed)"
+                return 0
+            fi
+        fi
+        ui_error "Panel restart failed — panel may be DOWN. Recover: cd $PANEL_DIR && docker compose up -d"
         return 1
     elif [ "$SERVICE" == "node" ]; then
         # PasarGuard nodes usually run on their own server and connect to the
@@ -230,7 +253,11 @@ restart_service() {
         if (cd "$NODE_DIR" && docker compose restart); then
             return 0
         fi
-        ui_error "Node restart failed"
+        if (cd "$NODE_DIR" && docker compose up -d); then
+            ui_warning "Node is back up (restart itself had failed)"
+            return 0
+        fi
+        ui_error "Node restart failed — node may be DOWN. Recover: cd $NODE_DIR && docker compose up -d"
         return 1
     else
         ui_error "Unknown service: $SERVICE"

@@ -25,6 +25,30 @@ THEME_VERSION="${THEME_VERSION:-2.2.1}"
 # Make sure the panel is detected and DATA_DIR is set
 detect_active_panel > /dev/null
 
+# theme_download_template <url> <dst> <classic|special>
+# Downloads to a temp file with timeouts, validates size/content, and only
+# then replaces <dst> — a broken/partial download never clobbers a good file
+# and never reports success.
+theme_download_template() {
+    local url="$1" dst="$2" kind="$3" tmp size
+    mkdir -p "$(dirname "$dst")" 2>/dev/null || return 1
+    tmp="$(mktemp "$(dirname "$dst")/.mrm-template-dl.XXXXXX" 2>/dev/null)" || return 1
+    if ! curl -sL -f --connect-timeout 10 --max-time 120 -o "$tmp" "$url" 2>/dev/null; then
+        rm -f "$tmp"; return 1
+    fi
+    size=$(stat -c%s "$tmp" 2>/dev/null || echo 0)
+    if [ "${size:-0}" -lt 1000 ] || grep -q "404: Not Found" "$tmp" 2>/dev/null; then
+        rm -f "$tmp"; return 1
+    fi
+    if [ "$kind" = "classic" ]; then
+        grep -q "guideBanner" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    else
+        grep -q "guideBanner" "$tmp" 2>/dev/null && { rm -f "$tmp"; return 1; }
+    fi
+    chmod 644 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$dst" 2>/dev/null || { rm -f "$tmp"; return 1; }
+}
+
 theme_get_special_source() {
     # Returns the pristine source for MRM Special template (must NOT be Classic)
     local candidate
@@ -49,9 +73,9 @@ theme_get_special_source() {
     local dl_dst="$DATA_DIR/templates/.special.pristine.html"
     mkdir -p "$(dirname "$dl_dst")" 2>/dev/null || true
     local ver
-    ver="$(get_mrm_version 2>/dev/null || cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.26")"
+    ver="$(get_mrm_version 2>/dev/null || cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.27")"
     local dl_url="https://raw.githubusercontent.com/Mohammad1724/mrm-manager-pasarguard/v${ver}/templates/subscription/index.html"
-    if curl -sL -f -o "$dl_dst" "$dl_url" 2>/dev/null && [ -s "$dl_dst" ] && ! grep -q "guideBanner" "$dl_dst" 2>/dev/null; then
+    if theme_download_template "$dl_url" "$dl_dst" special; then
         printf '%s\n' "$dl_dst"
         return 0
     fi
@@ -80,9 +104,9 @@ theme_get_classic_source() {
     local dl_dst="$DATA_DIR/templates/.classic.pristine.html"
     mkdir -p "$(dirname "$dl_dst")" 2>/dev/null || true
     local ver
-    ver="$(get_mrm_version 2>/dev/null || cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.26")"
+    ver="$(get_mrm_version 2>/dev/null || cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.27")"
     local dl_url="https://raw.githubusercontent.com/Mohammad1724/mrm-manager-pasarguard/v${ver}/templates/subscription-classic/index.html"
-    if curl -sL -f -o "$dl_dst" "$dl_url" 2>/dev/null && [ -s "$dl_dst" ] && grep -q "guideBanner" "$dl_dst" 2>/dev/null; then
+    if theme_download_template "$dl_url" "$dl_dst" classic; then
         printf '%s\n' "$dl_dst"
         return 0
     fi
@@ -120,7 +144,7 @@ payload = {
     'status': state,
     'active': active or old.get('active'),
     'message': message,
-    'started_at': old.get('started_at') or now,
+    'started_at': now if state == 'running' else (old.get('started_at') or now),
     'finished_at': now if state != 'running' else None,
 }
 tmp = p.with_suffix('.json.tmp')
@@ -143,17 +167,31 @@ theme_template_display_name() {
 
 theme_current_template() {
     # Prints: classic | special | none
+    # The live .env and the deployed files are the truth; template-status.json
+    # is only a last resort (it goes stale when files/.env change outside MRM).
     local dir st rel
+    rel="$(grep -E "^[[:space:]]*SUBSCRIPTION_PAGE_TEMPLATE[[:space:]]*=" "$PANEL_ENV" 2>/dev/null | tail -1 | cut -d'"' -f2)"
+    case "$rel" in
+        subscription-classic/*)
+            [ -s "$DATA_DIR/templates/subscription-classic/index.html" ] && { echo "classic"; return 0; } ;;
+        subscription-special/*)
+            [ -s "$DATA_DIR/templates/subscription-special/index.html" ] && { echo "special"; return 0; } ;;
+        subscription/*)
+            if [ -s "$DATA_DIR/templates/subscription/index.html" ]; then
+                if grep -q "guideBanner" "$DATA_DIR/templates/subscription/index.html" 2>/dev/null; then
+                    echo "classic"
+                else
+                    echo "special"
+                fi
+                return 0
+            fi ;;
+    esac
+
     dir="$(theme_mrm_data_dir)"
     st="$(python3 -c "import json;print(json.load(open('$dir/template-status.json')).get('active') or '')" 2>/dev/null || true)"
     case "$st" in
-        classic|special) echo "$st"; return 0 ;;
-    esac
-
-    rel="$(grep -E "^[[:space:]]*SUBSCRIPTION_PAGE_TEMPLATE[[:space:]]*=" "$PANEL_ENV" 2>/dev/null | tail -1 | cut -d'"' -f2)"
-    case "$rel" in
-        subscription-classic/*) echo "classic"; return 0 ;;
-        subscription-special/*) echo "special"; return 0 ;;
+        classic) [ -s "$DATA_DIR/templates/subscription-classic/index.html" ] && { echo "classic"; return 0; } ;;
+        special) [ -s "$DATA_DIR/templates/subscription-special/index.html" ] || [ -s "$DATA_DIR/templates/subscription/index.html" ] && { echo "special"; return 0; } ;;
     esac
 
     if [ -s "$DATA_DIR/templates/subscription/index.html" ]; then
@@ -194,19 +232,20 @@ theme_set_template() {
 
     mkdir -p "$DATA_DIR/templates/subscription" "$DATA_DIR/templates/subscription-classic" "$DATA_DIR/templates/subscription-special" 2>/dev/null || true
 
-    # Preserve pristine template copies
+    # Deploy ONLY this template's own paths — switching must never overwrite
+    # the other template's file (the old code copied the active template over
+    # BOTH subscription/ and subscription-classic/).
+    local served_file
     if [ "$key" = "classic" ]; then
+        served_file="$DATA_DIR/templates/subscription-classic/index.html"
         cp -f "$target_src" "$DATA_DIR/templates/.classic.pristine.html" 2>/dev/null || true
-    elif [ "$key" = "special" ]; then
+    else
+        served_file="$DATA_DIR/templates/subscription/index.html"
         cp -f "$target_src" "$DATA_DIR/templates/.special.pristine.html" 2>/dev/null || true
         cp -f "$target_src" "$DATA_DIR/templates/subscription-special/index.html" 2>/dev/null || true
     fi
-
-    # Deploy to BOTH candidate served paths on the host so whichever path PasarGuard reads is updated
-    local served_sub="$DATA_DIR/templates/subscription/index.html"
-    local served_classic="$DATA_DIR/templates/subscription-classic/index.html"
     # MRM-049: a failed copy must not end in "Template switched"
-    if ! cp -f "$target_src" "$served_sub" 2>/dev/null || ! cp -f "$target_src" "$served_classic" 2>/dev/null; then
+    if ! cp -f "$target_src" "$served_file" 2>/dev/null; then
         theme_write_template_status failed "$key" "Could not copy template files"
         ui_error "Could not copy template files — template NOT switched"
         return 1
@@ -216,9 +255,9 @@ theme_set_template() {
     local r_js="/opt/mrm-manager/plugin/mrm-runtime.js"
     [ -f "$r_js" ] || r_js="$DATA_DIR/plugin/mrm-runtime.js"
     if [ -f "$r_js" ]; then
-        for s_file in "$served_sub" "$served_classic"; do
+        for s_file in "$served_file"; do
             if [ -f "$s_file" ]; then
-                python3 - "$s_file" "$r_js" "mrm-runtime-inline" <<'PY' 2>/dev/null || true
+                python3 - "$s_file" "$r_js" "mrm-runtime-inline" <<'PY' 2>/dev/null || ui_warning "Runtime injection failed for $s_file"
 from pathlib import Path
 import re, sys
 template_path=Path(sys.argv[1]); runtime_path=Path(sys.argv[2]); marker=sys.argv[3]
@@ -246,16 +285,15 @@ PY
             img=$(docker inspect -f "{{.Config.Image}}" "$cid" 2>/dev/null || true)
             case "$img" in
                 *pasarguard/panel*)
+                    local c_subdir="subscription"
+                    [ "$key" = "classic" ] && c_subdir="subscription-classic"
                     for c_dest in \
-                        /code/app/templates/subscription/index.html \
-                        /code/app/templates/subscription-classic/index.html \
-                        /app/app/templates/subscription/index.html \
-                        /app/app/templates/subscription-classic/index.html \
-                        /opt/pasarguard/app/templates/subscription/index.html \
-                        /opt/pasarguard/app/templates/subscription-classic/index.html
+                        "/code/app/templates/$c_subdir/index.html" \
+                        "/app/app/templates/$c_subdir/index.html" \
+                        "/opt/pasarguard/app/templates/$c_subdir/index.html"
                     do
                         if docker exec "$cid" test -e "$(dirname "$c_dest")" >/dev/null 2>&1; then
-                            docker cp "$served_sub" "$cid:$c_dest" >/dev/null 2>&1 || true
+                            docker cp "$served_file" "$cid:$c_dest" >/dev/null 2>&1 || true
                         fi
                     done
                     ;;
@@ -389,8 +427,10 @@ def render(src, dst):
     tmp.replace(dst)
     return True
 
-render(src_s, dep_sp)
-render(src_c, dep_c)
+ok_s = render(src_s, dep_sp) if dep_sp.is_file() or src_s.is_file() else True
+ok_c = render(src_c, dep_c) if dep_c.is_file() or src_c.is_file() else True
+if not (ok_s and ok_c):
+    sys.exit(1)
 
 # Persist the values so the next refresh never has to guess again.
 try:
@@ -406,14 +446,13 @@ except Exception:
     pass
 PY
     then
+        # Keep the legacy served path in sync ONLY for the special template
+        # (subscription/ is its own path). Never copy one template over the
+        # other's file.
         local active_tpl
         active_tpl="$(theme_current_template)"
-        if [ "$active_tpl" = "classic" ] && [ -s "$DEP_C" ]; then
-            cp -f "$DEP_C" "$DEP_S" 2>/dev/null || true
-            cp -f "$DEP_C" "$D/templates/subscription-classic/index.html" 2>/dev/null || true
-        elif [ -s "$DEP_SP" ]; then
+        if [ "$active_tpl" = "special" ] && [ -s "$DEP_SP" ]; then
             cp -f "$DEP_SP" "$DEP_S" 2>/dev/null || true
-            cp -f "$DEP_SP" "$D/templates/subscription-classic/index.html" 2>/dev/null || true
         fi
 
         # Hot-inject into running Docker container across all potential paths
@@ -575,17 +614,16 @@ install_theme_wizard() {
     LOCAL_TEMPLATE="$(theme_get_local_template 2>/dev/null || true)"
 
     if [ -n "$LOCAL_TEMPLATE" ]; then
-        ui_success "MRM Special source: local copy"
-        cp "$LOCAL_TEMPLATE" "$TEMP_DL"
+        if cp "$LOCAL_TEMPLATE" "$TEMP_DL" 2>/dev/null && [ -s "$TEMP_DL" ]; then
+            ui_success "MRM Special source: local copy"
+        else
+            ui_error "Could not copy the local MRM Special template"
+            rm -rf "$TMP_DIR"
+            pause; return
+        fi
     else
         ui_task "Downloading MRM Special from GitHub"
-        if curl -sL -f -o "$TEMP_DL" "$THEME_HTML_URL" 2>/dev/null; then
-            if grep -q "404: Not Found" "$TEMP_DL" 2>/dev/null; then
-                ui_task_done bad "404"
-                ui_note "URL: $THEME_HTML_URL"
-                rm -rf "$TMP_DIR"
-                pause; return
-            fi
+        if theme_download_template "$THEME_HTML_URL" "$TEMP_DL" special; then
             ui_task_done ok
         else
             ui_task_done bad
@@ -606,12 +644,26 @@ install_theme_wizard() {
     rm -f "$CLASSIC_DL"
     CLASSIC_LOCAL="$(theme_get_local_classic_template 2>/dev/null || true)"
     if [ -n "$CLASSIC_LOCAL" ]; then
-        cp "$CLASSIC_LOCAL" "$CLASSIC_DL"
-        ui_success "MRM Classic source: local copy"
+        if cp "$CLASSIC_LOCAL" "$CLASSIC_DL" 2>/dev/null && [ -s "$CLASSIC_DL" ] && grep -q "guideBanner" "$CLASSIC_DL" 2>/dev/null; then
+            ui_success "MRM Classic source: local copy"
+        else
+            rm -f "$CLASSIC_DL"
+            if [ "$TARGET" = "classic" ]; then
+                ui_error "Local MRM Classic template is missing or invalid"
+                rm -rf "$TMP_DIR"
+                pause; return
+            fi
+            ui_warning "MRM Classic local copy invalid — continuing with MRM Special only"
+        fi
     else
         ui_task "Downloading MRM Classic from GitHub"
-        if curl -sL -f -o "$CLASSIC_DL" "$THEME_CLASSIC_HTML_URL" 2>/dev/null && ! grep -q "404: Not Found" "$CLASSIC_DL" 2>/dev/null; then
+        if theme_download_template "$THEME_CLASSIC_HTML_URL" "$CLASSIC_DL" classic; then
             ui_task_done ok
+        elif [ "$TARGET" = "classic" ]; then
+            ui_task_done bad
+            ui_note "URL: $THEME_CLASSIC_HTML_URL"
+            rm -rf "$TMP_DIR"
+            pause; return
         else
             ui_task_done warn "skipped — continuing with MRM Special only"
             rm -f "$CLASSIC_DL"
@@ -627,6 +679,7 @@ install_theme_wizard() {
     export SPECIAL_FINAL_FILE="$DATA_DIR/templates/subscription-special/index.html"
     export CLASSIC_NEW_FILE="$CLASSIC_DL"
     export CLASSIC_FINAL_FILE="$CLASSIC_FILE"
+    export THEME_TARGET="$TARGET"
     # Hand the active ui.sh palette to the interactive Python step (same look)
     export MRM_PY_ACCENT MRM_PY_MUTED MRM_PY_OK MRM_PY_ERR MRM_PY_TEXT MRM_PY_TITLE MRM_PY_FRAME MRM_PY_NC
     printf -v MRM_PY_ACCENT '%b' "$UI_C_ACCENT"; printf -v MRM_PY_MUTED '%b' "$UI_C_MUTED"
@@ -651,17 +704,19 @@ NC = os.environ.get('MRM_PY_NC', '')
 
 old_path = os.environ.get('OLD_FILE')
 pairs = []
+target = os.environ.get('THEME_TARGET', 'both')
 new_file = os.environ.get('NEW_FILE')
 final_file = os.environ.get('FINAL_FILE')
 special_final = os.environ.get('SPECIAL_FINAL_FILE')
-if new_file and final_file and os.path.isfile(new_file):
-    pairs.append((new_file, final_file))
-if new_file and special_final and os.path.isfile(new_file):
-    pairs.append((new_file, special_final))
+if target in ('both', 'special'):
+    if new_file and final_file and os.path.isfile(new_file):
+        pairs.append((new_file, final_file))
+    if new_file and special_final and os.path.isfile(new_file):
+        pairs.append((new_file, special_final))
 
 classic_new = os.environ.get('CLASSIC_NEW_FILE')
 classic_final = os.environ.get('CLASSIC_FINAL_FILE')
-if classic_new and classic_final and os.path.isfile(classic_new):
+if target in ('both', 'classic') and classic_new and classic_final and os.path.isfile(classic_new):
     pairs.append((classic_new, classic_final))
 
 if not pairs:
@@ -785,8 +840,10 @@ try:
         # The per-template directories (subscription-special/, subscription-classic/)
         # may not exist yet on a fresh data dir — create them instead of failing.
         os.makedirs(os.path.dirname(final_path) or '.', exist_ok=True)
-        with open(final_path, 'w', encoding='utf-8') as f:
+        tmp_path = final_path + '.tmp'
+        with open(tmp_path, 'w', encoding='utf-8') as f:
             f.write(content)
+        os.replace(tmp_path, final_path)
         print(f'  {OK}✔{NC} {TEXT}Written: {final_path}{NC}')
 
     # Persist the entered values for non-interactive template refreshes
@@ -833,8 +890,11 @@ PYEOF
         # In-panel integration + systemd watchers (unified setup)
         ui_task "Setting up in-panel manager & watchers"
         if [ -x "$MRM_DIR/special.sh" ]; then
-            bash "$MRM_DIR/special.sh" --install-quiet >/dev/null 2>&1 || true
-            ui_task_done ok
+            if bash "$MRM_DIR/special.sh" --install-quiet >/dev/null 2>&1; then
+                ui_task_done ok
+            else
+                ui_task_done warn "integration incomplete — run MRM Special install from the menu"
+            fi
         else
             ui_task_done warn "skipped"
         fi
@@ -942,6 +1002,7 @@ uninstall_theme() {
     ui_text "Removes the deployed template files and switches the panel back to its default page."
     ui_bullet "$DATA_DIR/templates/subscription"
     ui_bullet "$DATA_DIR/templates/subscription-classic"
+    ui_bullet "$DATA_DIR/templates/subscription-special"
     echo ""
     if ui_confirm "Delete the template files?"; then
         if declare -f mrm_create_restore_point >/dev/null 2>&1; then
@@ -950,20 +1011,24 @@ uninstall_theme() {
             [ -n "$RESTORE_POINT_ID" ] && ui_note "Restore point: $RESTORE_POINT_ID"
         fi
 
-        rm -rf "$DATA_DIR/templates/subscription" "$DATA_DIR/templates/subscription-classic"
+        # Point the panel back to its default page FIRST — deleting files
+        # while .env still references them leaves a broken subscription page.
+        if [ -f "$PANEL_ENV" ] && ! theme_clear_env; then
+            ui_error "Failed to remove the template settings from the panel .env — files kept"
+            pause; return
+        fi
+        if ! rm -rf "$DATA_DIR/templates/subscription" "$DATA_DIR/templates/subscription-classic" \
+                    "$DATA_DIR/templates/subscription-special" \
+                    "$DATA_DIR/templates/.classic.pristine.html" \
+                    "$DATA_DIR/templates/.special.pristine.html"; then
+            ui_error "Failed to delete template files"
+            pause; return
+        fi
         rm -f "$(theme_mrm_data_dir)/template-status.json"
-        if [ -f "$PANEL_ENV" ]; then
-            if ! theme_clear_env; then
-                ui_error "Failed to remove the template settings from the panel .env"
-                pause; return
-            fi
-            if theme_restart_panel; then
-                ui_success "Template removed and deactivated"
-            else
-                ui_warning "Template removed, but the panel restart failed — restart it manually"
-            fi
+        if theme_restart_panel; then
+            ui_success "Template removed and deactivated"
         else
-            ui_success "Template files removed"
+            ui_warning "Template removed, but the panel restart failed — restart it manually"
         fi
     else
         ui_cancelled
@@ -977,11 +1042,11 @@ is_theme_active() {
     # plain grep would report Theme "Active" on a default install
     # Also require the template file to exist (MRM-091b) — the env key alone
     # must not show "Active" if the template was removed/lost.
-    if grep -qE "^[[:space:]]*SUBSCRIPTION_PAGE_TEMPLATE[[:space:]]*=" "$PANEL_ENV" 2>/dev/null \
-        && [ -n "${DATA_DIR:-}" ] && [ -s "$DATA_DIR/templates/subscription/index.html" ]; then
-        return 0
-    fi
-    return 1
+    [ -n "${DATA_DIR:-}" ] || return 1
+    local rel
+    rel="$(grep -E "^[[:space:]]*SUBSCRIPTION_PAGE_TEMPLATE[[:space:]]*=" "$PANEL_ENV" 2>/dev/null | tail -1 | cut -d'"' -f2)"
+    [ -n "$rel" ] || return 1
+    [ -s "$DATA_DIR/templates/$rel" ]
 }
 
 theme_templates_status() {

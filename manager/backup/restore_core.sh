@@ -60,7 +60,7 @@ do_restore() {
     trap '[[ -n "${WORK_DIR:-}" && -d "${WORK_DIR:-}" && "$WORK_DIR" != "/" ]] && rm -rf "$WORK_DIR"; trap - RETURN' RETURN
 
     ui_spinner_start "Extracting archive"
-    if ! tar -xzf "$SELECTED" -C "$WORK_DIR" 2>/dev/null; then
+    if ! mrm_safe_extract_tar "$SELECTED" "$WORK_DIR"; then
         ui_spinner_stop
         ui_error "Failed to extract the archive — the file may be corrupted"
         rm -rf "$WORK_DIR"
@@ -166,8 +166,27 @@ do_restore() {
     local PANEL_COMPOSE_FILE NODE_COMPOSE_FILE
     PANEL_COMPOSE_FILE="$(get_existing_compose_file panel 2>/dev/null || true)"
     NODE_COMPOSE_FILE="$(get_existing_compose_file node 2>/dev/null || true)"
-    [ -n "$PANEL_COMPOSE_FILE" ] && run_compose_file "$PANEL_COMPOSE_FILE" stop >/dev/null 2>&1 || true
-    [ -n "$NODE_COMPOSE_FILE" ] && run_compose_file "$NODE_COMPOSE_FILE" stop >/dev/null 2>&1 || true
+    local STOP_FAILED=false
+    if [ -n "$PANEL_COMPOSE_FILE" ] && ! run_compose_file "$PANEL_COMPOSE_FILE" stop >/dev/null 2>&1; then
+        STOP_FAILED=true
+        log_backup "ERROR" "docker compose stop failed for panel ($PANEL_COMPOSE_FILE)"
+    fi
+    if [ -n "$NODE_COMPOSE_FILE" ] && ! run_compose_file "$NODE_COMPOSE_FILE" stop >/dev/null 2>&1; then
+        STOP_FAILED=true
+        log_backup "ERROR" "docker compose stop failed for node ($NODE_COMPOSE_FILE)"
+    fi
+    if [ "$STOP_FAILED" = true ]; then
+        ui_spinner_stop
+        ui_error "Could not stop services — restore aborted, nothing was changed."
+        ui_note "Stop the panel/node manually, then run the restore again."
+        # Bring back whatever did stop so the server is not left down.
+        [ -n "$NODE_COMPOSE_FILE" ] && run_compose_file "$NODE_COMPOSE_FILE" up -d >/dev/null 2>&1 || true
+        [ -n "$PANEL_COMPOSE_FILE" ] && run_compose_file "$PANEL_COMPOSE_FILE" up -d >/dev/null 2>&1 || true
+        rm -rf "$WORK_DIR"
+        trap - RETURN
+        ui_pause
+        return 1
+    fi
     sleep 2
     ui_spinner_stop
     ui_success "Services stopped"
@@ -373,12 +392,17 @@ do_restore() {
                 log_backup "INFO" "SQLite target from restored .env: $TARGET_SQLITE"
             fi
 
-            # 1) Host-visible absolute path (official installs: /var/lib/pasarguard/db.sqlite3)
+            # 1) Host-visible absolute path (official installs: /var/lib/pasarguard/db.sqlite3).
+            #    NEVER mkdir the target on the host: an in-container absolute
+            #    path (e.g. /code/db.sqlite3) would be created on the HOST and
+            #    reported as restored while the panel keeps its old DB.
+            #    Host copy only when the dir already exists AND the target is
+            #    under the known data/panel dirs or the file already exists.
             if [ "$SQLITE_OK" = true ] && [ -n "$TARGET_SQLITE" ] && [[ "$TARGET_SQLITE" == /* ]]; then
                 local TARGET_DIR D_OWNER
                 TARGET_DIR="$(dirname "$TARGET_SQLITE")"
-                mkdir -p "$TARGET_DIR" 2>/dev/null
-                if [ -d "$TARGET_DIR" ] && cp -f "$DB_RESTORE_PATH" "$TARGET_SQLITE" 2>/dev/null; then
+                if [ -d "$TARGET_DIR" ] && { [ -f "$TARGET_SQLITE" ] || [[ "$TARGET_SQLITE" == "$DATA_DIR"/* ]] || [[ "$TARGET_SQLITE" == "$PANEL_DIR"/* ]]; } \
+                   && cp -f "$DB_RESTORE_PATH" "$TARGET_SQLITE" 2>/dev/null && mrm_is_sqlite_file "$TARGET_SQLITE"; then
                     # Match ownership of the data dir (panel may run as non-root)
                     D_OWNER="$(stat -c '%u:%g' "$TARGET_DIR" 2>/dev/null)"
                     [ -n "$D_OWNER" ] && chown "$D_OWNER" "$TARGET_SQLITE" 2>/dev/null || true
@@ -444,11 +468,9 @@ do_restore() {
                 # "grep -iE postgres|timescale" can match an unrelated container
                 # (postgres_exporter, node-exporter…) and the DROP SCHEMA below
                 # would hit the WRONG database (same pattern as MRM-047)
-                DB_CONT=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(postgresql|timescaledb|postgres|timescale)[-_]?[0-9]*$' | head -1)
-                [ -z "$DB_CONT" ] && DB_CONT=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE "postgres|timescale" | head -1)
+                DB_CONT="$(mrm_find_db_container postgres)"
                 if [ -z "$DB_CONT" ]; then
-                    DB_CONT=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(postgresql|timescaledb|postgres|timescale)[-_]?[0-9]*$' | head -1)
-                    [ -z "$DB_CONT" ] && DB_CONT=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -iE "postgres|timescale" | head -1)
+                    DB_CONT="$(mrm_find_db_container postgres all)"
                     [ -n "$DB_CONT" ] && docker start "$DB_CONT" >/dev/null 2>&1
                 fi
                 # NEW SERVER FIX: If no postgres container exists at all (brand new server),
@@ -460,8 +482,7 @@ do_restore() {
                     # it the DB container was never created on a bare new server.
                     run_compose_file "$PANEL_COMPOSE_FILE" up -d timescaledb postgresql postgres db >/dev/null 2>&1 || true
                     sleep 3
-                    DB_CONT=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(postgresql|timescaledb|postgres|timescale)[-_]?[0-9]*$' | head -1)
-                    [ -z "$DB_CONT" ] && DB_CONT=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE "postgres|timescale" | head -1)
+                    DB_CONT="$(mrm_find_db_container postgres)"
                     if [ -n "$DB_CONT" ]; then
                         log_backup "SUCCESS" "Postgres container created from compose: $DB_CONT"
                     else
@@ -495,12 +516,15 @@ do_restore() {
 
                     local SQL_FILE="$DB_RESTORE_PATH"
                     local TEMP_SQL=""
+                    local GUNZIP_OK=true
                     if [ "$DB_IS_GZ" = true ]; then
                         TEMP_SQL="$ROOT/database/db.sql"
-                        if gunzip -c "$DB_RESTORE_PATH" > "$TEMP_SQL" 2>/dev/null; then
+                        if gunzip -c "$DB_RESTORE_PATH" > "$TEMP_SQL" 2>/dev/null && [ -s "$TEMP_SQL" ]; then
                             SQL_FILE="$TEMP_SQL"
                         else
-                            log_backup "ERROR" "Failed to gunzip DB"
+                            GUNZIP_OK=false
+                            log_backup "ERROR" "Failed to gunzip DB — aborting before touching the live database"
+                            ui_error "Failed to decompress the database dump — live DB left untouched"
                         fi
                     fi
 
@@ -508,13 +532,15 @@ do_restore() {
                     # A truncated/corrupt dump must NEVER destroy a working database.
                     # (MRM-108: a partial dump restores a schema with no data and no
                     # alembic_version -> panel crash-loops on start.)
-                    if ! mrm_pg_dump_ok "$SQL_FILE"; then
+                    if [ "$GUNZIP_OK" != true ]; then
+                        DB_IMPORTED=false
+                    elif ! mrm_pg_dump_ok "$SQL_FILE"; then
                         log_backup "ERROR" "Refusing to restore: dump is empty/truncated (missing pg_dump trailer)"
                         ui_error "Dump file is incomplete - aborting DB restore (live DB left untouched)"
                         DB_IMPORTED=false
                     else
                         local PGPASS_ENV=()
-                        [ -n "$DB_PASS" ] && PGPASS_ENV=(-e "PGPASSWORD=$DB_PASS")
+                        [ -n "$DB_PASS" ] && PGPASS_ENV=(-e PGPASSWORD)  # value inherited from env, never in argv
                         # FIX (MRM-108): -w on every psql call so it NEVER prompts
                         # for a password. docker exec has no TTY, so a prompt would
                         # hang or fail obscurely; fail loudly instead.
@@ -532,8 +558,8 @@ do_restore() {
                         # alembic_version is empty -> panel crash-loops with
                         # 'type "proxytypes" already exists').
                         local PREV_HAS_SCHEMA PREV_ALEMBIC
-                        PREV_HAS_SCHEMA="$(docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -tA -U "$DB_USER" -d "$DB_NAME" -c "SELECT to_regclass('public.proxytypes') IS NOT NULL;" 2>/dev/null || true)"
-                        PREV_ALEMBIC="$(docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -tA -U "$DB_USER" -d "$DB_NAME" -c "SELECT count(*) FROM alembic_version;" 2>/dev/null || true)"
+                        PREV_HAS_SCHEMA="$(PGPASSWORD="$DB_PASS" docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -tA -U "$DB_USER" -d "$DB_NAME" -c "SELECT to_regclass('public.proxytypes') IS NOT NULL;" 2>/dev/null || true)"
+                        PREV_ALEMBIC="$(PGPASSWORD="$DB_PASS" docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -tA -U "$DB_USER" -d "$DB_NAME" -c "SELECT count(*) FROM alembic_version;" 2>/dev/null || true)"
                         if [ "$PREV_HAS_SCHEMA" = "t" ] && [ "$PREV_ALEMBIC" != "1" ]; then
                             log_backup "WARNING" "Target DB is HALF-RESTORED (schema without alembic_version=$PREV_ALEMBIC) - a previous restore failed mid-import; it will be fully reset now"
                             ui_warning "Found a half-restored database from an earlier failed restore - resetting it completely"
@@ -543,12 +569,12 @@ do_restore() {
                         if [[ "$DB_NAME" =~ ^[A-Za-z0-9_]+$ ]]; then
                             # Kill lingering connections to the target DB (the panel
                             # is already stopped; pgbouncer may hold pooled links).
-                            docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -U "$PG_ADMIN" -d postgres -c \
+                            PGPASSWORD="$DB_PASS" docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -U "$PG_ADMIN" -d postgres -c \
                                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$DB_NAME' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
-                            if docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -U "$PG_ADMIN" -d postgres -c "DROP DATABASE IF EXISTS \"$DB_NAME\" WITH (FORCE);" >/dev/null 2>&1; then
+                            if PGPASSWORD="$DB_PASS" docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -U "$PG_ADMIN" -d postgres -c "DROP DATABASE IF EXISTS \"$DB_NAME\" WITH (FORCE);" >/dev/null 2>&1; then
                                 DB_DROPPED=true
-                                if docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -U "$PG_ADMIN" -d postgres -c "CREATE DATABASE \"$DB_NAME\" OWNER \"$DB_USER\";" >/dev/null 2>&1 \
-                                   || docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -U "$PG_ADMIN" -d postgres -c "CREATE DATABASE \"$DB_NAME\";" >/dev/null 2>&1; then
+                                if PGPASSWORD="$DB_PASS" docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -U "$PG_ADMIN" -d postgres -c "CREATE DATABASE \"$DB_NAME\" OWNER \"$DB_USER\";" >/dev/null 2>&1 \
+                                   || PGPASSWORD="$DB_PASS" docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -U "$PG_ADMIN" -d postgres -c "CREATE DATABASE \"$DB_NAME\";" >/dev/null 2>&1; then
                                     DB_RESET_OK=true
                                     log_backup "INFO" "Recreated database $DB_NAME (clean restore)"
                                 fi
@@ -570,7 +596,7 @@ do_restore() {
                             # Fallback: schema reset (DB user lacks CREATEDB or
                             # `postgres` maintenance DB access).
                             log_backup "WARNING" "DROP/CREATE DATABASE unavailable - falling back to schema reset"
-                            docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -U "$DB_USER" -d "$DB_NAME" -c "BEGIN; DROP SCHEMA public CASCADE; CREATE SCHEMA public; COMMIT;" >/dev/null 2>&1 || true
+                            PGPASSWORD="$DB_PASS" docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -U "$DB_USER" -d "$DB_NAME" -c "BEGIN; DROP SCHEMA public CASCADE; CREATE SCHEMA public; COMMIT;" >/dev/null 2>&1 || true
                         fi
 
                         # ── Import (ON_ERROR_STOP=1 so a mid-file error fails) ─────
@@ -580,16 +606,16 @@ do_restore() {
                         local DB_BROKEN=false IMPORT_KEEP
                         IMPORT_KEEP="/var/log/mrm-pg-import-$(date +%Y%m%d_%H%M%S).log"
                         if [ "$DB_READY" = true ]; then
-                            if docker exec -i "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" < "$SQL_FILE" >"$IMPORT_LOG" 2>&1; then
+                            if PGPASSWORD="$DB_PASS" docker exec -i "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" < "$SQL_FILE" >"$IMPORT_LOG" 2>&1; then
                                 # ── VERIFY before declaring success ────────────────
                                 # A zero exit code can still leave an incomplete DB; the
                                 # panel REQUIRES alembic_version (1 row). settings is
                                 # checked as a soft signal (exists in v3+ only).
                                 local ALEMBIC_ROWS SETTINGS_ROWS
-                                ALEMBIC_ROWS="$(docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -tA -U "$DB_USER" -d "$DB_NAME" -c "SELECT count(*) FROM alembic_version;" 2>/dev/null)"
+                                ALEMBIC_ROWS="$(PGPASSWORD="$DB_PASS" docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -tA -U "$DB_USER" -d "$DB_NAME" -c "SELECT count(*) FROM alembic_version;" 2>/dev/null)"
                                 if [ "$ALEMBIC_ROWS" = "1" ]; then
                                     DB_IMPORTED=true
-                                    SETTINGS_ROWS="$(docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -tA -U "$DB_USER" -d "$DB_NAME" -c "SELECT count(*) FROM settings;" 2>/dev/null)"
+                                    SETTINGS_ROWS="$(PGPASSWORD="$DB_PASS" docker exec "${PGPASS_ENV[@]}" "$DB_CONT" psql -w -tA -U "$DB_USER" -d "$DB_NAME" -c "SELECT count(*) FROM settings;" 2>/dev/null)"
                                     if [ -n "$SETTINGS_ROWS" ] && [ "$SETTINGS_ROWS" -ge 1 ] 2>/dev/null; then
                                         log_backup "SUCCESS" "PostgreSQL import verified (alembic_version=1, settings=$SETTINGS_ROWS)"
                                     else
@@ -651,11 +677,18 @@ do_restore() {
                     # Try host psql as a fallback
                     if command -v psql >/dev/null 2>&1; then
                         local SQL_FILE2="$DB_RESTORE_PATH"
+                        local GUNZIP_OK2=true
                         if [ "$DB_IS_GZ" = true ]; then
                             SQL_FILE2="$ROOT/database/db.sql"
-                            gunzip -c "$DB_RESTORE_PATH" > "$SQL_FILE2" 2>/dev/null
+                            if ! gunzip -c "$DB_RESTORE_PATH" > "$SQL_FILE2" 2>/dev/null || [ ! -s "$SQL_FILE2" ]; then
+                                GUNZIP_OK2=false
+                                log_backup "ERROR" "Failed to gunzip DB — aborting before touching the live database"
+                                ui_error "Failed to decompress the database dump — live DB left untouched"
+                            fi
                         fi
-                        if ! mrm_pg_dump_ok "$SQL_FILE2"; then
+                        if [ "$GUNZIP_OK2" != true ]; then
+                            DB_IMPORTED=false
+                        elif ! mrm_pg_dump_ok "$SQL_FILE2"; then
                             log_backup "ERROR" "Refusing to restore: dump is empty/truncated (missing pg_dump trailer)"
                             ui_error "Dump file is incomplete - aborting DB restore (live DB left untouched)"
                         else
@@ -681,11 +714,9 @@ do_restore() {
                 local DB_CONT
                 # FIX: precise compose-name match first (MRM-060), loose grep
                 # only as fallback — avoids picking an unrelated mysql container
-                DB_CONT=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(mysql|mariadb)[-_]?[0-9]*$' | head -1)
-                [ -z "$DB_CONT" ] && DB_CONT=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE "mysql|mariadb" | head -1)
+                DB_CONT="$(mrm_find_db_container mysql)"
                 if [ -z "$DB_CONT" ]; then
-                    DB_CONT=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(mysql|mariadb)[-_]?[0-9]*$' | head -1)
-                    [ -z "$DB_CONT" ] && DB_CONT=$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -iE "mysql|mariadb" | head -1)
+                    DB_CONT="$(mrm_find_db_container mysql all)"
                     [ -n "$DB_CONT" ] && docker start "$DB_CONT" >/dev/null 2>&1
                 fi
                 # NEW SERVER FIX: If no mysql container exists at all (brand new server),
@@ -694,8 +725,7 @@ do_restore() {
                     log_backup "INFO" "No MySQL container found - starting from restored compose (new server)"
                     run_compose_file "$PANEL_COMPOSE_FILE" up -d mysql mariadb db >/dev/null 2>&1 || true
                     sleep 3
-                    DB_CONT=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(mysql|mariadb)[-_]?[0-9]*$' | head -1)
-                    [ -z "$DB_CONT" ] && DB_CONT=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE "mysql|mariadb" | head -1)
+                    DB_CONT="$(mrm_find_db_container mysql)"
                     if [ -n "$DB_CONT" ]; then
                         log_backup "SUCCESS" "MySQL container created from compose: $DB_CONT"
                     fi
@@ -714,17 +744,26 @@ do_restore() {
                     [ -z "$DB_NAME" ] && DB_NAME="$DB_USER"
                     local SQL_FILE="$DB_RESTORE_PATH"
                     local TEMP_SQL=""
+                    local GUNZIP_OK=true
                     if [ "$DB_IS_GZ" = true ]; then
                         TEMP_SQL="$ROOT/database/db.sql"
-                        gunzip -c "$DB_RESTORE_PATH" > "$TEMP_SQL" 2>/dev/null && SQL_FILE="$TEMP_SQL"
+                        if gunzip -c "$DB_RESTORE_PATH" > "$TEMP_SQL" 2>/dev/null && [ -s "$TEMP_SQL" ]; then
+                            SQL_FILE="$TEMP_SQL"
+                        else
+                            GUNZIP_OK=false
+                            log_backup "ERROR" "Failed to gunzip DB — aborting before touching the live database"
+                            ui_error "Failed to decompress the database dump — live DB left untouched"
+                        fi
                     fi
                     # FIX (MRM-108): validate the dump before importing — a
                     # truncated mysqldump would silently produce a half-restored DB.
-                    if ! mrm_mysql_dump_ok "$SQL_FILE"; then
+                    if [ "$GUNZIP_OK" != true ]; then
+                        DB_IMPORTED=false
+                    elif ! mrm_mysql_dump_ok "$SQL_FILE"; then
                         log_backup "ERROR" "Refusing to restore: MySQL dump is empty/truncated (missing 'Dump completed' trailer)"
                         ui_error "Dump file is incomplete - aborting DB restore (live DB left untouched)"
                     else
-                        if docker exec -e MYSQL_PWD="$DB_PASS" "$DB_CONT" mysql -u "$DB_USER" "$DB_NAME" < "$SQL_FILE" 2>/dev/null; then
+                        if MYSQL_PWD="$DB_PASS" docker exec -e MYSQL_PWD "$DB_CONT" mysql -u "$DB_USER" "$DB_NAME" < "$SQL_FILE" 2>/dev/null; then
                             DB_IMPORTED=true
                         fi
                     fi
@@ -917,7 +956,7 @@ do_repair_db() {
 
     local WORK
     WORK="$(mktemp -d /tmp/mrm_repair.XXXXXX)"
-    if ! tar -xzf "$ARCHIVE" -C "$WORK" 2>/dev/null; then
+    if ! mrm_safe_extract_tar "$ARCHIVE" "$WORK"; then
         ui_error "Cannot extract the archive"
         rm -rf "$WORK"; ui_pause; return 1
     fi
@@ -939,15 +978,29 @@ do_repair_db() {
     esac
     log_backup "INFO" "repair-db: db file=$DB_FILE gz=$IS_GZ"
 
-    # Stop ONLY the panel service (the DB container must keep running)
-    local PANEL_COMPOSE_FILE
-    PANEL_COMPOSE_FILE="$(get_existing_compose_file panel 2>/dev/null || true)"
-    [ -n "$PANEL_COMPOSE_FILE" ] && run_compose_file "$PANEL_COMPOSE_FILE" stop pasarguard >/dev/null 2>&1 || true
-
+    # Decompress BEFORE stopping anything / dropping any database: a failed
+    # gunzip must abort with the live DB untouched (previously SQL stayed
+    # pointing at the .gz, validation passed on the gz, then DROP ran and
+    # the import fed gzip bytes to psql/mysql).
     local REPAIR_OK=false
     local SQL="$DB_FILE"
     if [ "$IS_GZ" = true ]; then
-        gunzip -c "$DB_FILE" > "$WORK/db.sql" 2>/dev/null && SQL="$WORK/db.sql"
+        if gunzip -c "$DB_FILE" > "$WORK/db.sql" 2>/dev/null && [ -s "$WORK/db.sql" ]; then
+            SQL="$WORK/db.sql"
+        else
+            ui_error "Failed to decompress the database dump — repair aborted, live DB untouched"
+            log_backup "ERROR" "repair-db: gunzip failed for $DB_FILE"
+            rm -rf "$WORK"; ui_pause; return 1
+        fi
+    fi
+
+    # Stop ONLY the panel service (the DB container must keep running)
+    local PANEL_COMPOSE_FILE
+    PANEL_COMPOSE_FILE="$(get_existing_compose_file panel 2>/dev/null || true)"
+    if [ -n "$PANEL_COMPOSE_FILE" ] && ! run_compose_file "$PANEL_COMPOSE_FILE" stop pasarguard >/dev/null 2>&1; then
+        ui_error "Could not stop the panel service — repair aborted, database untouched"
+        log_backup "ERROR" "repair-db: compose stop pasarguard failed"
+        rm -rf "$WORK"; ui_pause; return 1
     fi
 
     if mrm_is_sqlite_file "$DB_FILE" && [ "$IS_GZ" = false ]; then
@@ -956,26 +1009,48 @@ do_repair_db() {
         local TARGET_SQLITE ENV_URL
         ENV_URL="$(grep -m1 '^SQLALCHEMY_DATABASE_URL' "$PANEL_ENV" 2>/dev/null | cut -d'=' -f2- | tr -d "\"'" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         [ -n "$ENV_URL" ] && TARGET_SQLITE="$(mrm_sqlite_path_from_url "$ENV_URL" 2>/dev/null)"
-        if [ -n "$TARGET_SQLITE" ] && [[ "$TARGET_SQLITE" == /* ]]; then
-            mkdir -p "$(dirname "$TARGET_SQLITE")" 2>/dev/null
-            if cp -f "$DB_FILE" "$TARGET_SQLITE" 2>/dev/null; then REPAIR_OK=true; fi
-        else
-            local HOST_CAND
-            for HOST_CAND in "$DATA_DIR/db.sqlite3" "$PANEL_DIR/db.sqlite3"; do
-                if cp -f "$DB_FILE" "$HOST_CAND" 2>/dev/null; then REPAIR_OK=true; break; fi
-            done
+        # Never mkdir an in-container absolute path (e.g. /code) on the host
+        # and call it restored. Host copy only for existing host-visible
+        # targets; otherwise copy into the panel container itself.
+        if [ -n "$TARGET_SQLITE" ] && [[ "$TARGET_SQLITE" == /* ]] \
+           && [ -d "$(dirname "$TARGET_SQLITE")" ] \
+           && { [ -f "$TARGET_SQLITE" ] || [[ "$TARGET_SQLITE" == "$DATA_DIR"/* ]] || [[ "$TARGET_SQLITE" == "$PANEL_DIR"/* ]]; }; then
+            if cp -f "$DB_FILE" "$TARGET_SQLITE" 2>/dev/null && mrm_is_sqlite_file "$TARGET_SQLITE"; then REPAIR_OK=true; fi
+        fi
+        if [ "$REPAIR_OK" != true ]; then
+            local PCONT IN_PATH WD
+            PCONT="$(mrm_find_panel_container)"
+            if [ -n "$PCONT" ]; then
+                if [ -n "$TARGET_SQLITE" ] && [[ "$TARGET_SQLITE" == /* ]]; then
+                    IN_PATH="$TARGET_SQLITE"
+                elif [ -n "$TARGET_SQLITE" ]; then
+                    WD="$(docker inspect -f '{{.Config.WorkingDir}}' "$PCONT" 2>/dev/null)"
+                    [ -z "$WD" ] && WD="/code"
+                    IN_PATH="${WD%/}/$TARGET_SQLITE"
+                else
+                    IN_PATH="$(mrm_sqlite_path_from_container "$PCONT")"
+                fi
+                if docker cp "$DB_FILE" "$PCONT:$IN_PATH" >/dev/null 2>&1; then
+                    REPAIR_OK=true
+                    log_backup "SUCCESS" "SQLite repaired inside container: $IN_PATH"
+                else
+                    log_backup "ERROR" "docker cp to container failed: $IN_PATH"
+                fi
+            fi
+        fi
+        if [ "$REPAIR_OK" != true ]; then
+            ui_error "SQLite repair failed — database was NOT restored (see $BACKUP_LOG)"
         fi
         ui_spinner_stop
     elif mrm_pg_dump_ok "$SQL"; then
         # --- PostgreSQL/TimescaleDB repair ---
         ui_spinner_start "Re-importing the PostgreSQL database"
         local DB_CONT
-        DB_CONT="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(postgresql|timescaledb|postgres|timescale)[-_]?[0-9]*$' | head -1)"
-        [ -z "$DB_CONT" ] && DB_CONT="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE "postgres|timescale" | head -1)"
+        DB_CONT="$(mrm_find_db_container postgres)"
         if [ -z "$DB_CONT" ] && [ -n "$PANEL_COMPOSE_FILE" ]; then
             run_compose_file "$PANEL_COMPOSE_FILE" up -d timescaledb postgresql postgres db >/dev/null 2>&1 || true
             sleep 3
-            DB_CONT="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE "timescale|postgres" | head -1)"
+            DB_CONT="$(mrm_find_db_container postgres)"
         fi
         if [ -z "$DB_CONT" ]; then
             ui_spinner_stop
@@ -993,19 +1068,19 @@ do_repair_db() {
             DB_PASS_R="$(grep -m1 '^DB_PASSWORD' "$PANEL_ENV" 2>/dev/null | cut -d'=' -f2- | tr -d '"' | tr -d "'")"
             [ -z "$DB_PASS_R" ] && DB_PASS_R="$DB_PASS"
 
-            docker exec -e PGPASSWORD="$DB_PASS_R" "$DB_CONT" psql -w -U "$DB_USER" -d postgres -c \
+            PGPASSWORD="$DB_PASS_R" docker exec -e PGPASSWORD "$DB_CONT" psql -w -U "$DB_USER" -d postgres -c \
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$DB_NAME' AND pid <> pg_backend_pid();" >/dev/null 2>&1 || true
             local IMPORT_KEEP
             IMPORT_KEEP="/var/log/mrm-pg-import-$(date +%Y%m%d_%H%M%S).log"
             # MRM-111: ensure the .env role exists and install extensions
             # (timescaledb) BEFORE importing — a fresh DB has neither.
             mrm_sync_pg_role_password "$DB_CONT" "$DB_USER" "$DB_PASS_R" >/dev/null 2>&1 || true
-            if docker exec -e PGPASSWORD="$DB_PASS_R" "$DB_CONT" psql -w -U "$DB_USER" -d postgres -c "DROP DATABASE IF EXISTS \"$DB_NAME\" WITH (FORCE);" >/dev/null 2>&1 \
-               && docker exec -e PGPASSWORD="$DB_PASS_R" "$DB_CONT" psql -w -U "$DB_USER" -d postgres -c "CREATE DATABASE \"$DB_NAME\" OWNER \"$DB_USER\";" >/dev/null 2>&1; then
+            if PGPASSWORD="$DB_PASS_R" docker exec -e PGPASSWORD "$DB_CONT" psql -w -U "$DB_USER" -d postgres -c "DROP DATABASE IF EXISTS \"$DB_NAME\" WITH (FORCE);" >/dev/null 2>&1 \
+               && PGPASSWORD="$DB_PASS_R" docker exec -e PGPASSWORD "$DB_CONT" psql -w -U "$DB_USER" -d postgres -c "CREATE DATABASE \"$DB_NAME\" OWNER \"$DB_USER\";" >/dev/null 2>&1; then
                 mrm_pg_ensure_extensions "$DB_CONT" "$DB_USER" "$DB_NAME" "$SQL"
-                if docker exec -i -e PGPASSWORD="$DB_PASS_R" "$DB_CONT" psql -w -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" < "$SQL" > "$IMPORT_KEEP" 2>&1; then
+                if PGPASSWORD="$DB_PASS_R" docker exec -i -e PGPASSWORD "$DB_CONT" psql -w -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DB_NAME" < "$SQL" > "$IMPORT_KEEP" 2>&1; then
                     local ROWS
-                    ROWS="$(docker exec -e PGPASSWORD="$DB_PASS_R" "$DB_CONT" psql -w -tA -U "$DB_USER" -d "$DB_NAME" -c "SELECT count(*) FROM alembic_version;" 2>/dev/null)"
+                    ROWS="$(PGPASSWORD="$DB_PASS_R" docker exec -e PGPASSWORD "$DB_CONT" psql -w -tA -U "$DB_USER" -d "$DB_NAME" -c "SELECT count(*) FROM alembic_version;" 2>/dev/null)"
                     if [ "$ROWS" = "1" ]; then
                         REPAIR_OK=true
                         ui_success "Database re-imported and verified (alembic_version=1)"
@@ -1028,16 +1103,15 @@ do_repair_db() {
         # --- MySQL/MariaDB repair ---
         ui_spinner_start "Re-importing the MySQL database"
         local DB_CONT
-        DB_CONT="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(mysql|mariadb)[-_]?[0-9]*$' | head -1)"
-        [ -z "$DB_CONT" ] && DB_CONT="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE "mysql|mariadb" | head -1)"
+        DB_CONT="$(mrm_find_db_container mysql)"
         if [ -n "$DB_CONT" ]; then
             parse_db_credentials "$PANEL_ENV"
             [ -z "$DB_USER" ] && DB_USER="pasarguard"
             [ -z "$DB_NAME" ] && DB_NAME="$DB_USER"
             local MYSQL_ROOT_PASS
             MYSQL_ROOT_PASS="$(grep -m1 '^MYSQL_ROOT_PASSWORD' "$PANEL_ENV" 2>/dev/null | cut -d'=' -f2- | tr -d '"' | tr -d "'")"
-            if docker exec -e MYSQL_PWD="${MYSQL_ROOT_PASS:-$DB_PASS}" "$DB_CONT" mysql -uroot -e "DROP DATABASE IF EXISTS \`$DB_NAME\`; CREATE DATABASE \`$DB_NAME\`;" 2>/dev/null \
-               && docker exec -i -e MYSQL_PWD="${MYSQL_ROOT_PASS:-$DB_PASS}" "$DB_CONT" mysql -uroot "$DB_NAME" < "$SQL" 2>/dev/null; then
+            if MYSQL_PWD="${MYSQL_ROOT_PASS:-$DB_PASS}" docker exec -e MYSQL_PWD "$DB_CONT" mysql -uroot -e "DROP DATABASE IF EXISTS \`$DB_NAME\`; CREATE DATABASE \`$DB_NAME\`;" 2>/dev/null \
+               && MYSQL_PWD="${MYSQL_ROOT_PASS:-$DB_PASS}" docker exec -i -e MYSQL_PWD "$DB_CONT" mysql -uroot "$DB_NAME" < "$SQL" 2>/dev/null; then
                 REPAIR_OK=true
                 mrm_sync_mysql_user_password "$DB_CONT" "$DB_USER" "$DB_PASS" "$MYSQL_ROOT_PASS" || true
             fi

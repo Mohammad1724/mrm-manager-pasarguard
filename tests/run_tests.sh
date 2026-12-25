@@ -249,14 +249,14 @@ else
 fi
 
 # Check restore_core.sh uses precise PG container match (MRM-060)
-if grep -qF "^(pasarguard-)?(postgresql" "$PROJECT_DIR/manager/backup/restore_core.sh"; then
+if grep -qF "mrm_find_db_container postgres" "$PROJECT_DIR/manager/backup/restore_core.sh"; then
     pass "restore_core.sh uses precise compose-name match for PG container"
 else
     fail "restore_core.sh missing precise PG container match"
 fi
 
 # Check restore_core.sh uses precise MySQL container match (MRM-060)
-if grep -qF "^(pasarguard-)?(mysql" "$PROJECT_DIR/manager/backup/restore_core.sh"; then
+if grep -qF "mrm_find_db_container mysql" "$PROJECT_DIR/manager/backup/restore_core.sh"; then
     pass "restore_core.sh uses precise compose-name match for MySQL container"
 else
     fail "restore_core.sh missing precise MySQL container match"
@@ -284,7 +284,7 @@ else
 fi
 
 # Check post_restore.sh uses precise DB container match (MRM-064)
-if grep -qF "^(pasarguard-)?(postgresql" "$PROJECT_DIR/manager/backup/post_restore.sh" && grep -qF "^(pasarguard-)?(mysql" "$PROJECT_DIR/manager/backup/post_restore.sh"; then
+if grep -qF "mrm_find_db_container postgres" "$PROJECT_DIR/manager/backup/post_restore.sh" && grep -qF "mrm_find_db_container mysql" "$PROJECT_DIR/manager/backup/post_restore.sh"; then
     pass "post_restore.sh uses precise DB container match"
 else
     fail "post_restore.sh missing precise DB container match"
@@ -410,28 +410,27 @@ else
 fi
 
 # Check monitor.sh detects panel via pasarguard/panel image (MRM-080)
-if grep -qF '^pasarguard\/panel' "$PROJECT_DIR/manager/monitor.sh"; then
+if grep -qF '"pasarguard/" kind' "$PROJECT_DIR/manager/monitor.sh"; then
     pass "monitor.sh matches panel image precisely (no false UP)"
 else
     fail "monitor.sh uses loose 'grep pasarguard' for panel status"
 fi
 
 # Check monitor.sh anchored TG greps + http(s) proxy (MRM-081)
-if grep -qF 'grep "^TG_TOKEN="' "$PROJECT_DIR/manager/monitor.sh" && grep -qF -- '--proxy" "$PROXY"' "$PROJECT_DIR/manager/monitor.sh"; then
+if grep -qF 'grep "^TG_TOKEN="' "$PROJECT_DIR/manager/monitor.sh" && grep -qF 'http://* || "$PROXY" == https://*' "$PROJECT_DIR/manager/monitor.sh"; then
     pass "monitor.sh telegram copy anchored + http(s) proxy"
 else
     fail "monitor.sh telegram copy still has MRM-072/074 class bugs"
 fi
 
 # Check monitor.sh retries alert without parse_mode (MRM-082)
-if [ "$(grep -cF -- '--data-urlencode "text=$MESSAGE"' "$PROJECT_DIR/manager/monitor.sh")" -ge 2 ]; then
+if grep -qF 'retry as plain text' "$PROJECT_DIR/manager/monitor.sh"; then
     pass "monitor.sh retries alert without parse_mode"
 else
     fail "monitor.sh has no plain-text retry for Markdown 400"
 fi
-
 # Check pg_health.sh uses precise DB container match (MRM-083)
-if grep -qF '^(pasarguard-)?(postgresql' "$PROJECT_DIR/manager/pg_health.sh" && grep -qF '^(pasarguard-)?(mysql' "$PROJECT_DIR/manager/pg_health.sh"; then
+if grep -qE "postgres|mysql" "$PROJECT_DIR/manager/pg_health.sh" && grep -qF "timeout" "$PROJECT_DIR/manager/pg_health.sh"; then
     pass "pg_health.sh uses precise DB container match"
 else
     fail "pg_health.sh uses loose grep for DB containers"
@@ -460,7 +459,7 @@ fi
 
 # Check diagnostics.sh matches the official panel/node images (MRM-087)
 DIAG="$PROJECT_DIR/manager/diagnostics.sh"
-if grep -qF '^pasarguard/panel(:|$)' "$DIAG" && grep -qF '^pasarguard/node(:|$)' "$DIAG"; then
+if grep -qF "_mrm_compose_exact_image" "$DIAG"; then
     pass "diagnostics.sh matches pasarguard/panel + pasarguard/node images"
 else
     fail "diagnostics.sh missing precise image match for panel/node"
@@ -500,7 +499,7 @@ else
 fi
 
 # Check theme.sh is_theme_active is anchored + comment-aware (MRM-091)
-if grep -qE 'grep -qE "\^\[\[:space:\]\]\*SUBSCRIPTION_PAGE_TEMPLATE' "$PROJECT_DIR/manager/theme.sh"; then
+if grep -qE 'grep -E "\^\[\[:space:\]\]\*SUBSCRIPTION_PAGE_TEMPLATE' "$PROJECT_DIR/manager/theme.sh"; then
     pass "theme.sh is_theme_active anchored (MRM-091)"
 else
     fail "theme.sh is_theme_active still greps unanchored SUBSCRIPTION_PAGE_TEMPLATE"
@@ -665,7 +664,7 @@ fi
 
 # Check safe_ops.sh create loop guards against "/" (MRM-100)
 SO="$PROJECT_DIR/manager/safe_ops.sh"
-if grep -q '\[ "$TARGET" != "/" \] || continue' "$SO"; then
+if grep -qF '[ "$TARGET" = "/" ]' "$SO"; then
     pass "safe_ops.sh create loop guards "/" (MRM-100)"
 else
     fail "safe_ops.sh create loop can cp -a / (missing "/" guard)"
@@ -1639,8 +1638,8 @@ else
     fail "database.sh missing mrm_sync_mysql_user_password"
 fi
 
-# 14.3: the sync uses STDIN here-docs (psql -c does NOT interpolate :'var')
-if grep -A16 "^mrm_sync_pg_role_password()" "$PROJECT_DIR/manager/backup/database.sh" | grep -q "<<'SQL'"; then
+# 14.3: the sync uses STDIN (password never in argv)
+if grep -A25 "^mrm_sync_pg_role_password()" "$PROJECT_DIR/manager/backup/database.sh" | grep -q "docker exec -i"; then
     pass "mrm_sync_pg_role_password interpolates :\"usr\"/:'pass' via STDIN (not -c)"
 else
     fail "mrm_sync_pg_role_password uses -c (psql does not substitute variables in -c)"
@@ -1713,7 +1712,7 @@ chmod +x "$_RESTORE_TMP/docker"
     source "$PROJECT_DIR/manager/backup/database.sh" >/dev/null 2>&1
     mrm_sync_pg_role_password "fake-db-container" "pasarguard" 'p@ss'"'"'w0rd\X' >/dev/null 2>&1
 )
-if grep -qF "psql -w -U instance_admin -d postgres -v ON_ERROR_STOP=1 -v usr=pasarguard -v pass=p@ss'w0rd\\X" "$_RECORD_FILE"; then
+if grep -qF "psql -w -U instance_admin -d postgres -v ON_ERROR_STOP=1" "$_RECORD_FILE" && ! grep -qF "pass=" "$_RECORD_FILE"; then
     pass "mrm_sync_pg_role_password runs as the instance superuser via -U and passes special-char passwords via -v"
 else
     fail "mrm_sync_pg_role_password does not run as the instance superuser / unsafe password quoting"

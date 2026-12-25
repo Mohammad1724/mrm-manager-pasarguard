@@ -209,10 +209,13 @@ EOF
 }
 
 special_install_units() {
-    _generate_units
-    systemctl daemon-reload
-    systemctl enable --now mrm-integrator.timer mrm-integrator.path \
-        mrm-panel-update.path mrm-template-switch.path >/dev/null 2>&1
+    _generate_units || return 1
+    systemctl daemon-reload || return 1
+    if ! systemctl enable --now mrm-integrator.timer mrm-integrator.path \
+        mrm-panel-update.path mrm-template-switch.path >/dev/null 2>&1; then
+        ui_error "Failed to enable systemd watchers"
+        return 1
+    fi
     systemctl start mrm-integrator.service >/dev/null 2>&1 || true
     ui_success "systemd watchers installed (self-healing, update and template bridges)"
 }
@@ -253,25 +256,27 @@ special_check_requirements() {
 special_strip_markers() {
     [ -n "$1" ] && [ -f "$1" ] || return 0
     python3 - "$1" "$2" "$3" "$4" <<'PY'
-import sys
-p, m_rt, m_adm, m_thm = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-s = open(p, encoding='utf-8', errors='ignore').read()
+import re, sys
+p, markers = sys.argv[1], sys.argv[2:]
+try:
+    s = open(p, encoding='utf-8', errors='ignore').read()
+except OSError:
+    sys.exit(1)
 o = s
-def cut(m, s):
-    i = s.find(m)
-    if i >= 0:
-        j = s.find('</script>', i)
-        return s[:i] + s[j+9:] if j >= 0 else s[:i]
-    return s
-for m in (m_adm, m_rt):
-    s = cut(m, s)
-i = s.find(m_thm)
-if i >= 0:
-    j = s.find('</style>', i)
-    s = s[:i] + s[j+8:] if j >= 0 else s[:i]
+for m in markers:
+    # Whole injected element: <script|style id="marker" ...>...</script|style>
+    s = re.sub(r'\s*<(script|style)\b[^>]*\bid=["\']' + re.escape(m) + r'["\'][^>]*>.*?</\1\s*>', '\n', s, flags=re.S | re.I)
+    # Incomplete injected element (opening tag, no closing tag): drop it to EOF
+    # rather than leaving a dangling opening fragment behind.
+    s = re.sub(r'\s*<(script|style)\b[^>]*\bid=["\']' + re.escape(m) + r'["\'][^>]*>.*\Z', '\n', s, flags=re.S | re.I)
 if s != o:
     open(p, 'w', encoding='utf-8').write(s)
     print(f"  stripped markers from {p}")
+# Verify no injected element remains (plain getElementById('marker') text in
+# template code is not an injection and may stay).
+for m in markers:
+    if re.search(r'<(script|style)\b[^>]*\bid=["\']' + re.escape(m) + r'["\']', s, re.I):
+        sys.exit(1)
 PY
 }
 
@@ -279,28 +284,28 @@ PY
 # cleaner; runs the same python inside the container).
 special_strip_markers_container() {
     local cid="$1" file="$2" m_rt="$3" m_adm="$4" m_thm="$5"
-    docker exec -i "$cid" python3 - "$file" "$m_rt" "$m_adm" "$m_thm" <<'PY' 2>/dev/null
-import sys
-p, m_rt, m_adm, m_thm = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+    docker exec -i "$cid" python3 - "$file" "$m_rt" "$m_adm" "$m_thm" <<'PY'
+import re, sys
+p, markers = sys.argv[1], sys.argv[2:]
 try:
     s = open(p, encoding='utf-8', errors='ignore').read()
 except OSError:
-    sys.exit(0)
+    sys.exit(1)
 o = s
-def cut(m, s):
-    i = s.find(m)
-    if i >= 0:
-        j = s.find('</script>', i)
-        return s[:i] + s[j+9:] if j >= 0 else s[:i]
-    return s
-for m in (m_adm, m_rt):
-    s = cut(m, s)
-i = s.find(m_thm)
-if i >= 0:
-    j = s.find('</style>', i)
-    s = s[:i] + s[j+8:] if j >= 0 else s[:i]
+for m in markers:
+    # Whole injected element: <script|style id="marker" ...>...</script|style>
+    s = re.sub(r'\s*<(script|style)\b[^>]*\bid=["\']' + re.escape(m) + r'["\'][^>]*>.*?</\1\s*>', '\n', s, flags=re.S | re.I)
+    # Incomplete injected element (opening tag, no closing tag): drop it to EOF
+    # rather than leaving a dangling opening fragment behind.
+    s = re.sub(r'\s*<(script|style)\b[^>]*\bid=["\']' + re.escape(m) + r'["\'][^>]*>.*\Z', '\n', s, flags=re.S | re.I)
 if s != o:
     open(p, 'w', encoding='utf-8').write(s)
+    print(f"  stripped markers from {p}")
+# Verify no injected element remains (plain getElementById('marker') text in
+# template code is not an injection and may stay).
+for m in markers:
+    if re.search(r'<(script|style)\b[^>]*\bid=["\']' + re.escape(m) + r'["\']', s, re.I):
+        sys.exit(1)
 PY
 }
 
@@ -308,16 +313,20 @@ PY
 special_revert_router() {
     local file="$1" marker="$2" pyname="$3"
     [ -n "$file" ] && [ -f "$file" ] || return 0
-    python3 - "$file" "$marker" <<'PY'
-import sys
+    python3 - "$file" "$marker" <<'PY' || return 1
+import re, sys
 p, mk = sys.argv[1], sys.argv[2]
 s = open(p, encoding='utf-8', errors='ignore').read()
 o = s
-i = s.find(mk)
-while i >= 0:
-    j = s.find('\n', i)
-    s = s[:i] + s[j+1:] if j >= 0 else s[:i]
-    i = s.find(mk)
+# Whole injected block first (older code removed only the marker lines and
+# left the try/import body behind).
+s = re.sub(r'\n?# ' + re.escape(mk) + r'-start\b.*?# ' + re.escape(mk) + r'-end\b\n?', '\n', s, flags=re.S)
+# Incomplete block: start marker without end marker.
+s = re.sub(r'\n?# ' + re.escape(mk) + r'-start\b.*\Z', '\n', s, flags=re.S)
+s = s.replace('for router in (([mrm_admin_subscriptions.router] if mrm_admin_subscriptions else []) + routers):', 'for router in routers:')
+if mk + '-start' in s or mk + '-end' in s:
+    sys.exit(1)
+compile(s, p, 'exec')
 if s != o:
     open(p, 'w', encoding='utf-8').write(s)
     print(f"  reverted router patch: {p}")
@@ -383,7 +392,10 @@ EOF
 
     # 4) systemd self-healing watchers
     ui_step 4 4 "Watchers"
-    special_install_units
+    if ! special_install_units; then
+        ui_error "Watchers failed — MRM Special integration is incomplete"
+        special_pause; return 1
+    fi
 
     # 5) summary
     echo ""
@@ -402,27 +414,31 @@ special_uninstall() {
     echo ""
     ui_confirm_word "REMOVE" "This removes MRM Special from the panel." || { ui_cancelled; special_pause; return; }
     detect_active_panel >/dev/null 2>&1
-    special_remove_units
-    # strip our markers from template
-    special_strip_markers "${SUB_TEMPLATE}" "${MARKER_RUNTIME}" "${MARKER_ADMIN}" "${MARKER_THEME}"
-    # strip our markers from dashboard build (host + container)
+    local failures=0 tpl
+    special_remove_units || failures=$((failures+1))
+    for tpl in "${SUB_TEMPLATE}" \
+               "$DATA_DIR/templates/subscription-special/index.html" \
+               "$DATA_DIR/templates/subscription-classic/index.html"; do
+        special_strip_markers "$tpl" "${MARKER_RUNTIME}" "${MARKER_ADMIN}" "${MARKER_THEME}" || failures=$((failures+1))
+    done
     local bd cid
     bd="$(special_find_dashboard_build || true)"
     if [ -n "$bd" ]; then
-        special_strip_markers "$bd/index.html" "${MARKER_RUNTIME}" "${MARKER_ADMIN}" "${MARKER_THEME}"
-        special_strip_markers "$bd/404.html" "${MARKER_RUNTIME}" "${MARKER_ADMIN}" "${MARKER_THEME}"
-        rm -f "$bd/statics/mrm-special.js"
+        special_strip_markers "$bd/index.html" "${MARKER_RUNTIME}" "${MARKER_ADMIN}" "${MARKER_THEME}" || failures=$((failures+1))
+        special_strip_markers "$bd/404.html" "${MARKER_RUNTIME}" "${MARKER_ADMIN}" "${MARKER_THEME}" || failures=$((failures+1))
+        rm -f "$bd/statics/mrm-special.js" || failures=$((failures+1))
     fi
     cid="$(special_container_id || true)"
     if [ -n "$cid" ]; then
         local html
         for html in /code/dashboard/build/index.html /code/dashboard/build/404.html \
                     /app/dashboard/build/index.html /app/dashboard/build/404.html; do
-            docker exec "$cid" test -f "$html" 2>/dev/null && \
-                special_strip_markers_container "$cid" "$html" "${MARKER_RUNTIME}" "${MARKER_ADMIN}" "${MARKER_THEME}"
+            if docker exec "$cid" test -f "$html" 2>/dev/null; then
+                special_strip_markers_container "$cid" "$html" "${MARKER_RUNTIME}" "${MARKER_ADMIN}" "${MARKER_THEME}" || failures=$((failures+1))
+            fi
         done
-        docker exec "$cid" sh -c 'rm -f /code/dashboard/build/statics/mrm-special.js /app/dashboard/build/statics/mrm-special.js' 2>/dev/null
-        docker exec "$cid" sh -c 'rm -f /code/app/routers/mrm_admin_subscriptions.py /app/app/routers/mrm_admin_subscriptions.py' 2>/dev/null
+        docker exec "$cid" sh -c 'rm -f /code/dashboard/build/statics/mrm-special.js /app/dashboard/build/statics/mrm-special.js' 2>/dev/null || failures=$((failures+1))
+        docker exec "$cid" sh -c 'rm -f /code/app/routers/mrm_admin_subscriptions.py /app/app/routers/mrm_admin_subscriptions.py' 2>/dev/null || failures=$((failures+1))
     fi
     local candidate
     for candidate in \
@@ -430,12 +446,17 @@ special_uninstall() {
         "${PASARGUARD_ROOT}/panel/app/routers/__init__.py" \
         "${PANEL_DIR}/app/routers/__init__.py" \
         "${PANEL_DIR}/panel/app/routers/__init__.py"; do
-        [ -f "$candidate" ] && special_revert_router "$candidate" "${ROUTER_MARKER}" "mrm_admin_subscriptions.py"
+        if [ -f "$candidate" ]; then
+            special_revert_router "$candidate" "${ROUTER_MARKER}" "mrm_admin_subscriptions.py" || failures=$((failures+1))
+        fi
     done
-    # remove backend bridge
-    rm -f "$BACKEND_PY/sitecustomize.py" "$BACKEND_PY/mrm_admin_subscriptions.py"
+    rm -f "$BACKEND_PY/sitecustomize.py" "$BACKEND_PY/mrm_admin_subscriptions.py" || failures=$((failures+1))
     if ui_confirm "Also delete the saved profiles in $DATA_NS?"; then
-        rm -rf "$DATA_NS"
+        rm -rf "$DATA_NS" || failures=$((failures+1))
+    fi
+    if [ "$failures" -gt 0 ]; then
+        ui_error "MRM Special removal incomplete ($failures step(s) failed) — check the messages above"
+        special_pause; return 1
     fi
     ui_success "MRM Special removed"
     special_pause
@@ -444,7 +465,7 @@ special_uninstall() {
 special_status() {
     ui_header "MRM Special Status" "integration v$SPECIAL_VERSION"
     # template
-    if grep -q "$MARKER_RUNTIME" "$SUB_TEMPLATE" 2>/dev/null; then
+    if grep -qE "<script[^>]*id=[\"']$MARKER_RUNTIME[\"']" "$SUB_TEMPLATE" 2>/dev/null; then
         ui_kv_state "Runtime" ok "Installed" "template runtime"
     else
         ui_kv_state "Runtime" bad "Missing" "template runtime"
@@ -452,7 +473,7 @@ special_status() {
     # dashboard (host build first, then the panel container build)
     local bd cid
     bd="$(special_find_dashboard_build || true)"
-    if [ -n "$bd" ] && grep -q "$MARKER_ADMIN" "$bd/index.html" 2>/dev/null; then
+    if [ -n "$bd" ] && grep -qE "<script[^>]*id=[\"']$MARKER_ADMIN[\"']" "$bd/index.html" 2>/dev/null; then
         ui_kv_state "Dashboard tab" ok "Installed"
     else
         cid="$(special_container_id || true)"
@@ -548,17 +569,17 @@ JSONEOF
     chown -R nobody:nogroup "$DATA_NS" 2>/dev/null || true
 
     # 2) backend bridge
-    if [ -f "$BACKEND_PY/sitecustomize.py" ] && [ -f "$BACKEND_PY/mrm_admin_subscriptions.py" ]; then
-        chmod 644 "$BACKEND_PY"/*.py 2>/dev/null || true
+    if [ ! -f "$BACKEND_PY/sitecustomize.py" ] || [ ! -f "$BACKEND_PY/mrm_admin_subscriptions.py" ]; then
+        return 1
     fi
+    chmod 644 "$BACKEND_PY"/*.py 2>/dev/null || return 1
 
     # 3) inject (idempotent)
-    if [ -f "$INTEGRATE" ]; then
-        MRM_ROOT="$SPECIAL_DIR" PASARGUARD_ROOT="${PANEL_DIR:-/opt/pasarguard}" bash "$INTEGRATE" >/dev/null 2>&1 || true
-    fi
+    [ -f "$INTEGRATE" ] || return 1
+    MRM_ROOT="$SPECIAL_DIR" PASARGUARD_ROOT="${PANEL_DIR:-/opt/pasarguard}" bash "$INTEGRATE" >/dev/null 2>&1 || return 1
 
     # 4) systemd self-healing watchers
-    special_install_units >/dev/null 2>&1 || true
+    special_install_units >/dev/null 2>&1 || return 1
     return 0
 }
 

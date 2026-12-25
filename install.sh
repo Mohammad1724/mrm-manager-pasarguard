@@ -7,12 +7,12 @@ INSTALL_DIR="/opt/mrm-manager"
 # verified against checksums.txt (integrity). install.sh itself is bootstrapped
 # via the README curl command and therefore cannot self-verify.
 REPO_BASE_URL="https://raw.githubusercontent.com/Mohammad1724/mrm-manager-pasarguard"
-REPO_REF="v1.5.26"
+REPO_REF="v1.5.27"
 MANAGER_REPO_URL="$REPO_BASE_URL/$REPO_REF"
 VERSION_REGISTRY_URL="$MANAGER_REPO_URL/versions.conf"
 CHECKSUMS_URL="$MANAGER_REPO_URL/checksums.txt"
 # MRM-004: bounded downloads, TLS only
-CURL_BASE=(curl -fsSL --connect-timeout 10 --max-time 60 --proto '=https' --tlsv1.2)
+CURL_BASE=(curl -fsSL --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' --tlsv1.2)
 
 # ─── Minimal UI (ui.sh is not installed yet — same look, self-contained) ─────
 # 256-colour capable? `tput colors` is unreliable over SSH (Termius, PuTTY and
@@ -188,6 +188,33 @@ ui_header() {
 # MRM-006: POSIX-safe root check (EUID is undefined under dash)
 [ "$(id -u)" -ne 0 ] && { ui_error "Please run as root"; exit 1; }
 
+# Serialize install/update: two installers writing the same tree at once
+# produces a mixed-version install. The lock is released before exec'ing
+# the manager at the end so it never blocks a later update.
+MRM_INSTALL_LOCK="/var/lock/mrm-manager-install.lock"
+if command -v flock >/dev/null 2>&1; then
+    if [ -L "$MRM_INSTALL_LOCK" ]; then
+        ui_error "Refusing symlinked lock file: $MRM_INSTALL_LOCK"; exit 1
+    fi
+    exec 9>>"$MRM_INSTALL_LOCK" || { ui_error "Cannot open install lock: $MRM_INSTALL_LOCK"; exit 1; }
+    if ! flock -n 9; then
+        ui_error "Another MRM install/update is already running — wait for it to finish."
+        exit 1
+    fi
+else
+    ui_warning "flock not found — install is not serialized against a concurrent update"
+fi
+# Never leave an open task line (or temp files) behind on interrupt/exit.
+MRM_INSTALL_TMPFILES=()
+_mrm_install_cleanup() {
+    _task_break
+    local _f
+    for _f in "${MRM_INSTALL_TMPFILES[@]}"; do [ -n "$_f" ] && rm -f "$_f"; done
+}
+trap _mrm_install_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 ui_header "MRM Manager Installer"
 
 # ─── Pre-flight: fail before touching anything, with a way out ──────────────
@@ -241,6 +268,7 @@ fi
 # instead of surfacing as a stream of per-file download failures.
 MRM_VERSION=""
 VERSION_REGISTRY_FILE="$(mktemp)"
+MRM_INSTALL_TMPFILES+=("$VERSION_REGISTRY_FILE")
 ui_task "Contacting the release host"
 if "${CURL_BASE[@]}" -o "$VERSION_REGISTRY_FILE" "$VERSION_REGISTRY_URL" 2>/dev/null; then
     MRM_VERSION="$(grep -E '^MRM_VERSION=' "$VERSION_REGISTRY_FILE" 2>/dev/null | head -1 | cut -d'"' -f2)"
@@ -257,16 +285,27 @@ rm -f "$VERSION_REGISTRY_FILE"
 
 # Fallback only if the registry answered but carried no version
 if [ -z "$MRM_VERSION" ]; then
-    MRM_VERSION="1.5.26"
+    MRM_VERSION="1.5.27"
     ui_warning "versions.conf answered without MRM_VERSION — assuming ${MRM_VERSION}"
 fi
 
+# A downgrade must never be silent (stale cache / pinned older release).
+INSTALLED_VERSION="$(head -1 "$INSTALL_DIR/VERSION" 2>/dev/null || true)"
+if [ -n "$INSTALLED_VERSION" ] && [ "$INSTALLED_VERSION" != "$MRM_VERSION" ]; then
+    _newest="$(printf '%s\n%s\n' "$INSTALLED_VERSION" "$MRM_VERSION" | sort -V | tail -1)"
+    if [ "$_newest" = "$INSTALLED_VERSION" ]; then
+        ui_warning "DOWNGRADE: installed v${INSTALLED_VERSION} -> v${MRM_VERSION}"
+        ui_warning "This replaces the newer version with an older one."
+    else
+        ui_note "Upgrade: v${INSTALLED_VERSION} -> v${MRM_VERSION}"
+    fi
+fi
 ui_note "Release: $REPO_REF  ·  Target: $INSTALL_DIR"
 [ "$HAD_PREVIOUS" -eq 1 ] && ui_note "Rollback copy: ${INSTALL_DIR}.previous"
 
 # MRM-001: integrity manifest (checksums.txt) is mandatory — abort if absent
 CHECKSUMS_FILE="$(mktemp)"
-trap 'rm -f "$CHECKSUMS_FILE"' EXIT
+MRM_INSTALL_TMPFILES+=("$CHECKSUMS_FILE")
 if ! "${CURL_BASE[@]}" -o "$CHECKSUMS_FILE" "$CHECKSUMS_URL" 2>/dev/null; then
     ui_error "Could not download the integrity manifest (checksums.txt)"
     ui_note "Nothing was installed — files are only written after their checksum is verified."
@@ -426,9 +465,12 @@ fi
 
 if "${CURL_BASE[@]}" -o "$INSTALL_DIR/index.html" "$MANAGER_REPO_URL/templates/subscription/index.html" 2>/dev/null; then
     if verify_download "$INSTALL_DIR/index.html" "templates/subscription/index.html"; then
-        ui_success "MRM Special template"
         mkdir -p "$INSTALL_DIR/templates/subscription-special" 2>/dev/null || true
-        cp -f "$INSTALL_DIR/index.html" "$INSTALL_DIR/templates/subscription-special/index.html" 2>/dev/null || true
+        if cp -f "$INSTALL_DIR/index.html" "$INSTALL_DIR/templates/subscription-special/index.html" 2>/dev/null; then
+            ui_success "MRM Special template"
+        else
+            ui_warning "MRM Special template downloaded but could not be copied into place"
+        fi
         if [ -n "$DATA_DIR" ] && [ -d "$DATA_DIR/templates" ]; then
             mkdir -p "$DATA_DIR/templates/subscription-special" 2>/dev/null || true
             cp -f "$INSTALL_DIR/index.html" "$DATA_DIR/templates/subscription-special/index.html" 2>/dev/null || true
@@ -464,8 +506,10 @@ ui_step 5 5 "Panel integration and CLI"
 # the old build forever. Skipped where the panel is not installed (node-only servers).
 TEMPLATES_LIVE=0
 if [ -f /opt/pasarguard/.env ] || [ -d "${DATA_DIR:-/nonexistent}/templates" ]; then
-    bash "$INSTALL_DIR/theme.sh" --redeploy 2>/dev/null | sed "s/^/${PAD}/" || true
-    TEMPLATES_LIVE=1
+    bash "$INSTALL_DIR/theme.sh" --redeploy 2>/dev/null | sed "s/^/${PAD}/"
+    if [ "${PIPESTATUS[0]:-0}" -eq 0 ]; then TEMPLATES_LIVE=1; else
+        ui_warning "Template redeploy reported a problem — panel may still serve the old page"
+    fi
 else
     ui_note "Panel is not on this server — templates kept in $INSTALL_DIR for later use"
 fi
@@ -477,13 +521,17 @@ cat > /usr/local/bin/mrm << 'EOF'
 #!/bin/bash
 if [[ "$1" == "--version" || "$1" == "-v" ]]; then
     [ -r /opt/mrm-manager/versions.conf ] && source /opt/mrm-manager/versions.conf
-    echo "MRM Manager ${MRM_VERSION:-$(cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.26")}"
+    echo "MRM Manager ${MRM_VERSION:-$(cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.27")}"
     exit 0
 fi
 exec bash /opt/mrm-manager/main.sh "$@"
 EOF
-chmod +x /usr/local/bin/mrm
-ui_success "mrm command ready"
+if chmod +x /usr/local/bin/mrm && [ -x /usr/local/bin/mrm ]; then
+    ui_success "mrm command ready"
+else
+    ui_error "Could not create the mrm command at /usr/local/bin/mrm"
+    exit 1
+fi
 
 # Installation succeeded — the rollback copy is no longer needed
 rm -rf "${INSTALL_DIR}.previous" 2>/dev/null
@@ -496,7 +544,11 @@ if [ -n "${DATA_DIR:-}" ] && [ -d "$DATA_DIR" ]; then
     printf '{\n  "version": "%s",\n  "release": "%s",\n  "installed_at": "%s",\n  "source": "install.sh"\n}\n' \
         "$MRM_VERSION" "$REPO_REF" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$DATA_DIR/mrm/install-state.json" 2>/dev/null || true
     chmod 600 "$DATA_DIR/mrm/install-state.json" 2>/dev/null || true
-    ui_success "Panel update check will report v${MRM_VERSION}"
+    if [ -s "$DATA_DIR/mrm/install-state.json" ]; then
+        ui_success "Panel update check will report v${MRM_VERSION}"
+    else
+        ui_warning "Could not record the installed release for the panel update check"
+    fi
 fi
 
 echo ""
@@ -524,6 +576,7 @@ else
 fi
 echo ""
 if [[ "$RUN_NOW" =~ ^[Yy]$ ]]; then
+    exec 9>&- 2>/dev/null || true
     exec /usr/local/bin/mrm
 fi
 exit 0

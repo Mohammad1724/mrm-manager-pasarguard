@@ -155,7 +155,7 @@ ph_fix_jobs() {
     if ui_confirm "Restart the panel to apply?" y; then
         local CF
         CF="$(get_panel_compose_file 2>/dev/null)"
-        if [ -n "$CF" ] && (cd "$PANEL_DIR" && docker compose -f "$CF" restart >/dev/null 2>&1); then
+        if [ -n "$CF" ] && (cd "$PANEL_DIR" && timeout 60 docker compose -f "$CF" restart >/dev/null 2>&1); then
             ui_success "Panel restarted"
         else
             ui_warning "Restart it manually:"
@@ -165,13 +165,89 @@ ph_fix_jobs() {
     pause
 }
 
+# Exact running panel container: compose service "pasarguard" or the exact
+# official image. Never "first compose container" (that can be the DB) and
+# never a stopped container (docker exec would fail or hang).
+ph_find_panel_container() {
+    local CF CID IDS ID IMAGE
+    CF="$(get_panel_compose_file 2>/dev/null || true)"
+    if [ -n "$CF" ]; then
+        CID="$(timeout 20 docker compose -f "$CF" ps --status running -q pasarguard 2>/dev/null | head -1)"
+        [ -n "$CID" ] && { printf '%s\n' "$CID"; return 0; }
+        IDS="$(timeout 20 docker compose -f "$CF" ps --status running -q 2>/dev/null)"
+        for ID in $IDS; do
+            IMAGE="$(timeout 10 docker inspect --format '{{.Config.Image}}' "$ID" 2>/dev/null)"
+            IMAGE="${IMAGE%%@*}"
+            case "$IMAGE" in
+                pasarguard/panel|pasarguard/panel:*|docker.io/pasarguard/panel|docker.io/pasarguard/panel:*|index.docker.io/pasarguard/panel|index.docker.io/pasarguard/panel:*)
+                    printf '%s\n' "$ID"; return 0 ;;
+            esac
+        done
+        return 1
+    fi
+    timeout 20 docker ps --format '{{.ID}}|{{.Image}}' 2>/dev/null | awk -F'|' '
+        {
+            image=$2; sub(/@.*/, "", image)
+            n=split(image, parts, "/"); sub(/:.*/, "", parts[n])
+            image=parts[1]; for (i=2; i<=n; i++) image=image "/" parts[i]
+            if (image == "pasarguard/panel" ||
+                image == "docker.io/pasarguard/panel" ||
+                image == "index.docker.io/pasarguard/panel") { print $1; exit }
+        }'
+}
+
+# Exact DB container for this panel. With a compose file, only services in
+# that project count (DB host service first, then known DB service names);
+# exporters/log shippers and other projects never match. Without compose,
+# require an exact DB image plus an exact service-style container name.
+ph_find_db_container() {
+    local TYPE="$1" HOST="$2" CF CID SERVICE
+    CF="$(get_panel_compose_file 2>/dev/null || true)"
+    if [ -n "$CF" ]; then
+        local SERVICES
+        SERVICES="$(timeout 20 docker compose -f "$CF" ps --status running --services 2>/dev/null)"
+        for SERVICE in "$HOST" postgres postgresql timescale timescaledb mysql mariadb; do
+            [[ "$SERVICE" =~ ^[A-Za-z0-9_.-]+$ ]] || continue
+            if printf '%s\n' "$SERVICES" | grep -qx "$SERVICE"; then
+                CID="$(timeout 20 docker compose -f "$CF" ps --status running -q "$SERVICE" 2>/dev/null | head -1)"
+                [ -n "$CID" ] && { printf '%s\n' "$CID"; return 0; }
+            fi
+        done
+        return 1
+    fi
+    timeout 20 docker ps --format '{{.ID}}|{{.Names}}|{{.Image}}' 2>/dev/null | awk -F'|' -v type="$TYPE" '
+        function repo(image,   n, parts, i, out) {
+            sub(/@.*/, "", image)
+            n=split(image, parts, "/"); sub(/:.*/, "", parts[n])
+            out=parts[1]; for (i=2; i<=n; i++) out=out "/" parts[i]
+            return out
+        }
+        {
+            r=repo($3); name=$2
+            if (type == "postgres") {
+                if ((r == "postgres" || r == "postgresql" || r == "timescale/timescaledb" ||
+                     r == "docker.io/library/postgres" || r == "docker.io/timescale/timescaledb") &&
+                    name ~ /(^|[-_])(postgres|postgresql|timescale|timescaledb)([-_][0-9]+)?$/) { print $1; exit }
+            } else {
+                if ((r == "mysql" || r == "mariadb" ||
+                     r == "docker.io/library/mysql" || r == "docker.io/library/mariadb") &&
+                    name ~ /(^|[-_])(mysql|mariadb)([-_][0-9]+)?$/) { print $1; exit }
+            }
+        }'
+}
+
 # ─── 4) Nodes audit (panel DB: nodes table) ─────────────────────────────────
 ph_nodes_report() {
     local CONT PROBE TYPE
     command -v docker >/dev/null 2>&1 || { ui_error "docker not found"; return 1; }
-    CONT="$(mrm_find_panel_container 2>/dev/null || true)"
+    CONT="$(ph_find_panel_container 2>/dev/null || true)"
     [ -z "$CONT" ] && { ui_error "PasarGuard panel container not found — is it running?"; return 1; }
-    PROBE="$(mrm_probe_database "$CONT" 2>/dev/null || true)"
+    if declare -f mrm_probe_database >/dev/null 2>&1; then
+        export -f mrm_probe_database 2>/dev/null || true
+        PROBE="$(timeout 20 bash -c 'mrm_probe_database "$1"' _ "$CONT" 2>/dev/null || true)"
+    else
+        PROBE=""
+    fi
     TYPE="${PROBE%%|*}"
     local RAW=""
     case "$TYPE" in
@@ -179,27 +255,22 @@ ph_nodes_report() {
             local HOST PORT USER PASS DB PGC SQL
             IFS='|' read -r _ HOST PORT USER PASS DB <<< "$PROBE"
             PASS="$(mrm_b64dec "$PASS" 2>/dev/null)"
-            # FIX: precise compose-name match first — bare grep could pick an
-            # unrelated container (logs-postgres-1, postgres_exporter…) (MRM-083)
-            PGC="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(postgresql|timescaledb|postgres|timescale)[-_]?[0-9]*$' | head -1)"
-            [ -z "$PGC" ] && PGC="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE 'postgres|timescale' | head -1)"
+            PGC="$(ph_find_db_container postgres "$HOST")"
             [ -z "$PGC" ] && { ui_error "PostgreSQL container not found"; return 1; }
             SQL="SELECT id,name,address,port,status,keep_alive,default_timeout,internal_timeout,connection_type,COALESCE(node_version,'-'),COALESCE(xray_version,'-'),COALESCE(substr(message,1,80),'') FROM nodes ORDER BY id;"
-            RAW="$(docker exec -e PGPASSWORD="$PASS" "$PGC" psql -w -A -t -F'|' -h "$HOST" -p "$PORT" -U "$USER" -d "$DB" -c "$SQL" 2>/dev/null)"
+            RAW="$(PGPASSWORD="$PASS" timeout 20 docker exec -e PGPASSWORD "$PGC" psql -w -A -t -F'|' -h "$HOST" -p "$PORT" -U "$USER" -d "$DB" -c "$SQL" 2>/dev/null)"
             if [ -z "$RAW" ] && { [ "$HOST" != "127.0.0.1" ] || [ "$PORT" != "5432" ]; }; then
-                RAW="$(docker exec -e PGPASSWORD="$PASS" "$PGC" psql -w -A -t -F'|' -h 127.0.0.1 -p 5432 -U "$USER" -d "$DB" -c "$SQL" 2>/dev/null)"
+                RAW="$(PGPASSWORD="$PASS" timeout 20 docker exec -e PGPASSWORD "$PGC" psql -w -A -t -F'|' -h 127.0.0.1 -p 5432 -U "$USER" -d "$DB" -c "$SQL" 2>/dev/null)"
             fi
             ;;
         mysql|mariadb)
             local HOST PORT USER PASS DB MYSQLC SQL
             IFS='|' read -r _ HOST PORT USER PASS DB <<< "$PROBE"
             PASS="$(mrm_b64dec "$PASS" 2>/dev/null)"
-            # FIX: precise compose-name match first (MRM-083)
-            MYSQLC="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(pasarguard-)?(mysql|mariadb)[-_]?[0-9]*$' | head -1)"
-            [ -z "$MYSQLC" ] && MYSQLC="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE 'mysql|mariadb' | head -1)"
+            MYSQLC="$(ph_find_db_container mysql "$HOST")"
             [ -z "$MYSQLC" ] && { ui_error "MySQL container not found"; return 1; }
             SQL="SELECT id,name,address,port,status,keep_alive,default_timeout,internal_timeout,connection_type,COALESCE(node_version,'-'),COALESCE(xray_version,'-'),COALESCE(SUBSTRING(message,1,80),'') FROM nodes ORDER BY id;"
-            RAW="$(docker exec -e MYSQL_PWD="$PASS" "$MYSQLC" mysql -B -N -h"$HOST" -P"$PORT" -u"$USER" "$DB" -e "$SQL" 2>/dev/null)"
+            RAW="$(MYSQL_PWD="$PASS" timeout 20 docker exec -e MYSQL_PWD "$MYSQLC" mysql -B -N -h"$HOST" -P"$PORT" -u"$USER" "$DB" -e "$SQL" 2>/dev/null)"
             ;;
         sqlite)
             local DBFILE
@@ -248,7 +319,7 @@ PY
 # ─── 5) Owner temp key (official CLI) ───────────────────────────────────────
 ph_temp_key() {
     local CONT
-    CONT="$(mrm_find_panel_container 2>/dev/null || true)"
+    CONT="$(ph_find_panel_container 2>/dev/null || true)"
     if [ -z "$CONT" ]; then
         ui_error "Panel container not found"
         return 1
@@ -258,8 +329,8 @@ ph_temp_key() {
     echo ""
     # FIX: -t requires a TTY on stdin; generate-temp-key only prints output
     # (no interactive prompt) so -i is enough and works in non-TTY runs (MRM-084)
-    docker exec -i "$CONT" pasarguard-cli generate-temp-key 2>/dev/null \
-        || docker exec -i "$CONT" python /code/pasarguard-cli.py generate-temp-key 2>/dev/null \
+    timeout 20 docker exec -i "$CONT" pasarguard-cli generate-temp-key 2>/dev/null \
+        || timeout 20 docker exec -i "$CONT" python /code/pasarguard-cli.py generate-temp-key 2>/dev/null \
         || ui_error "Could not run the CLI inside the container"
     echo ""
     ui_warning "The key is valid for 5 minutes and single-use — use it on the login page as Owner."

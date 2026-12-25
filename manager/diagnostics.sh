@@ -14,23 +14,46 @@ if ! declare -f mrm_create_restore_point >/dev/null 2>&1 && [ -r "$MRM_DIR/safe_
 # shellcheck source=/dev/null
 if [ -r "$MRM_DIR/monitor.sh" ]; then source "$MRM_DIR/monitor.sh" 2>/dev/null || true; fi
 
+# Exact running-container check. A compose project may contain DB/helper
+# containers, so "some container is Up" must never count as panel/node up.
+_mrm_diag_exact_container() {
+    local KIND="$1"
+    if declare -f _mrm_exact_container_id >/dev/null 2>&1; then
+        [ -n "$(_mrm_exact_container_id "$KIND")" ]
+        return
+    fi
+    timeout 20 docker ps --format '{{.Image}}' 2>/dev/null | awk -v kind="$KIND" '
+        {
+            image=$0; sub(/@.*/, "", image)
+            n=split(image, parts, "/"); sub(/:.*/, "", parts[n])
+            image=parts[1]; for (i=2; i<=n; i++) image=image "/" parts[i]
+            if (image == "pasarguard/" kind ||
+                image == "docker.io/pasarguard/" kind ||
+                image == "index.docker.io/pasarguard/" kind) found=1
+        }
+        END { exit(found ? 0 : 1) }'
+}
+
 mrm_panel_running() {
-    # Fast path: the official pasarguard/panel image is up (MRM-087 — an exact
-    # image match, so pasarguard-node/exporter containers never count as the
-    # panel). Compose state is only consulted for custom image names.
-    docker ps --format '{{.Image}}' 2>/dev/null | grep -qE "^pasarguard/panel(:|$)" && return 0
     local COMPOSE_FILE
     COMPOSE_FILE="$(get_panel_compose_file 2>/dev/null || true)"
-    [ -n "$COMPOSE_FILE" ] && docker compose -f "$COMPOSE_FILE" ps 2>/dev/null | grep -q "Up"
+    if [ -n "$COMPOSE_FILE" ]; then
+        timeout 20 docker compose -f "$COMPOSE_FILE" ps --status running --services 2>/dev/null | grep -qx "pasarguard" && return 0
+        declare -f _mrm_compose_exact_image >/dev/null 2>&1 && _mrm_compose_exact_image "$COMPOSE_FILE" panel
+        return
+    fi
+    _mrm_diag_exact_container panel
 }
 
 mrm_node_running() {
-    # Same strategy as mrm_panel_running for the official pasarguard/node image
-    # (MRM-087/MRM-039: the old "pg-node" pattern never matched pasarguard-node-1).
-    docker ps --format '{{.Image}}' 2>/dev/null | grep -qE "^pasarguard/node(:|$)" && return 0
     local COMPOSE_FILE
     COMPOSE_FILE="$(get_node_compose_file 2>/dev/null || true)"
-    [ -n "$COMPOSE_FILE" ] && docker compose -f "$COMPOSE_FILE" ps 2>/dev/null | grep -q "Up"
+    if [ -n "$COMPOSE_FILE" ]; then
+        timeout 20 docker compose -f "$COMPOSE_FILE" ps --status running --services 2>/dev/null | grep -qE '^(node|pasarguard-node)$' && return 0
+        declare -f _mrm_compose_exact_image >/dev/null 2>&1 && _mrm_compose_exact_image "$COMPOSE_FILE" node
+        return
+    fi
+    _mrm_diag_exact_container node
 }
 
 mrm_nginx_running() {
@@ -164,16 +187,16 @@ mrm_check_docker_health() {
         echo "not_installed"
         return
     fi
-    if ! systemctl is-active docker >/dev/null 2>&1 && ! pgrep dockerd >/dev/null 2>&1; then
+    # A dockerd process alone is not proof the daemon answers; Doctor must
+    # not report OK when Docker is stopped or wedged.
+    if ! timeout 10 docker info >/dev/null 2>&1; then
         echo "stopped"
         return
     fi
-    local IMAGES
-    IMAGES=$(docker images --format '{{.Repository}}' 2>/dev/null | wc -l)
-    local CONTAINERS
-    CONTAINERS=$(docker ps -q 2>/dev/null | wc -l)
-    local DANGLING
-    DANGLING=$(docker images -f "dangling=true" -q 2>/dev/null | wc -l)
+    local IMAGES CONTAINERS DANGLING
+    IMAGES=$(timeout 20 docker images --format '{{.Repository}}' 2>/dev/null | wc -l)
+    CONTAINERS=$(timeout 20 docker ps -q 2>/dev/null | wc -l)
+    DANGLING=$(timeout 20 docker images -f "dangling=true" -q 2>/dev/null | wc -l)
     echo "ok $CONTAINERS $IMAGES $DANGLING"
 }
 
@@ -181,12 +204,12 @@ mrm_check_panel_logs() {
     local COMPOSE_FILE="$1"
     local ERRORS=0
     if [ -n "$COMPOSE_FILE" ]; then
-        ERRORS=$(docker compose -f "$COMPOSE_FILE" logs --tail 100 2>/dev/null | grep -iE "error|failed|exception|critical" | wc -l)
+        ERRORS=$(timeout 20 docker compose -f "$COMPOSE_FILE" logs --tail 100 2>/dev/null | grep -iE "error|failed|exception|critical" | wc -l)
     else
         local CID
         CID=$(get_panel_container_id 2>/dev/null)
         if [ -n "$CID" ]; then
-            ERRORS=$(docker logs "$CID" --tail 100 2>/dev/null | grep -iE "error|failed|exception|critical" | wc -l)
+            ERRORS=$(timeout 20 docker logs "$CID" --tail 100 2>/dev/null | grep -iE "error|failed|exception|critical" | wc -l)
         fi
     fi
     echo "$ERRORS"
@@ -263,8 +286,17 @@ mrm_status_panel() {
 # Backwards-compatible name used by older callers
 mrm_render_home_dashboard() { mrm_status_panel; }
 
+DIAG_ERRORS=0
+DIAG_WARNINGS=0
+DIAG_COUNTING=1
 diag_report_line() {
     local TYPE="$1" MESSAGE="$2"
+    if [ "${DIAG_COUNTING:-1}" -eq 1 ]; then
+        case "$TYPE" in
+            error) DIAG_ERRORS=$((DIAG_ERRORS + 1)) ;;
+            warn)  DIAG_WARNINGS=$((DIAG_WARNINGS + 1)) ;;
+        esac
+    fi
     case "$TYPE" in
         ok) ui_success "$MESSAGE" ;;
         warn) ui_warning "$MESSAGE" ;;
@@ -274,6 +306,7 @@ diag_report_line() {
 }
 
 run_full_diagnostics() {
+    DIAG_ERRORS=0; DIAG_WARNINGS=0; DIAG_COUNTING=1
     local PANEL_COMPOSE NODE_COMPOSE CERT_COUNT DISK_INFO DISK_USAGE DISK_FREE RAM_INFO RAM_USED RAM_TOTAL RAM_PERCENT CPU_INFO CPU_USED LOAD DOCKER_INFO
     local PANEL_HERE=0 NODE_HERE=0 ROLE_TXT
     detect_active_panel > /dev/null
@@ -335,7 +368,9 @@ run_full_diagnostics() {
         diag_report_line warn "Nothing to check — neither the panel nor a node is installed here"
     fi
     if command -v nginx >/dev/null 2>&1; then
-        if mrm_nginx_running; then diag_report_line ok "Nginx is running"; else diag_report_line warn "Nginx is installed but not running"; fi
+        if mrm_nginx_running; then diag_report_line ok "Nginx is running"
+        elif mrm_domain_split_enabled; then diag_report_line error "Nginx is not running but domain separation depends on it"
+        else diag_report_line warn "Nginx is installed but not running"; fi
     else
         diag_report_line info "Nginx is not installed (only needed for domain separation / reverse proxy)"
     fi
@@ -381,11 +416,11 @@ run_full_diagnostics() {
             diag_report_line error "Found $LOG_ERRORS errors in the panel logs"
             ui_note "Last errors:"
             if [ -n "$PANEL_COMPOSE" ]; then
-                docker compose -f "$PANEL_COMPOSE" logs --tail 100 2>/dev/null | grep -iE "error|failed|exception|critical" | tail -n 5
+                timeout 20 docker compose -f "$PANEL_COMPOSE" logs --tail 100 2>/dev/null | grep -iE "error|failed|exception|critical" | tail -n 5
             else
                 local CID
                 CID=$(get_panel_container_id 2>/dev/null)
-                [ -n "$CID" ] && docker logs "$CID" --tail 100 2>/dev/null | grep -iE "error|failed|exception|critical" | tail -n 5
+                [ -n "$CID" ] && timeout 20 docker logs "$CID" --tail 100 2>/dev/null | grep -iE "error|failed|exception|critical" | tail -n 5
             fi
             echo ""
         elif [ "$LOG_ERRORS" -gt 0 ] 2>/dev/null; then
@@ -396,17 +431,25 @@ run_full_diagnostics() {
         if [ ! -f "$PANEL_ENV" ]; then
             diag_report_line error "Panel .env missing — the panel cannot start"
         fi
-        if [ -n "$PANEL_COMPOSE" ] && ! docker compose -f "$PANEL_COMPOSE" config >/dev/null 2>&1; then
+        if [ -n "$PANEL_COMPOSE" ] && ! timeout 20 docker compose -f "$PANEL_COMPOSE" config >/dev/null 2>&1; then
             diag_report_line error "docker compose config is invalid — check $PANEL_COMPOSE"
         fi
         echo ""
     fi
 
     ui_section "Feature Health"
-    [ "$CERT_COUNT" -gt 0 ] 2>/dev/null && diag_report_line ok "SSL certificates: $CERT_COUNT" || diag_report_line warn "No Let's Encrypt certificates found"
+    local SSL_STATE SSL_MODE
+    SSL_STATE="$(mrm_ssl_state)"; SSL_MODE="${SSL_STATE%% *}"
+    case "$SSL_MODE" in
+        ok) diag_report_line ok "SSL: ${SSL_STATE#* }" ;;
+        warn) diag_report_line warn "SSL: ${SSL_STATE#* }" ;;
+        *) diag_report_line error "SSL: ${SSL_STATE#* }" ;;
+    esac
     if [ "$PANEL_HERE" -eq 1 ]; then
         mrm_theme_enabled && diag_report_line ok "Theme is active" || diag_report_line info "Theme is inactive"
-        mrm_domain_split_enabled && diag_report_line ok "Domain separation is configured" || diag_report_line info "Domain separation is inactive"
+        if mrm_domain_split_enabled && mrm_nginx_running; then diag_report_line ok "Domain separation is configured and nginx is running"
+        elif mrm_domain_split_enabled; then diag_report_line error "Domain separation is configured but nginx is not running"
+        else diag_report_line info "Domain separation is inactive"; fi
         mrm_telegram_enabled && diag_report_line ok "Telegram backup is configured" || diag_report_line info "Telegram backup is not configured"
         [ -n "$(mrm_latest_backup_file)" ] && diag_report_line ok "Latest backup: $(mrm_latest_backup_text)" || diag_report_line warn "No backups found in $(mrm_backup_dir)"
     else
@@ -434,22 +477,38 @@ run_full_diagnostics() {
 
     ui_section "Recommendations"
     local ADVICE=0
+    DIAG_COUNTING=0
     if [ "$DISK_USAGE" -gt 80 ] 2>/dev/null; then diag_report_line warn "Free disk space: docker system prune · remove old backups in $(mrm_backup_dir)"; ADVICE=1; fi
     if [ "$LOG_ERRORS" -gt 5 ] 2>/dev/null; then diag_report_line warn "Inspect the panel logs: docker compose logs -f"; ADVICE=1; fi
     if [ "$PANEL_HERE" -eq 1 ] && ! mrm_panel_running; then diag_report_line error "Panel is DOWN — run: cd $PANEL_DIR && docker compose up -d"; ADVICE=1; fi
     if [ "$NODE_HERE" -eq 1 ] && ! mrm_node_running; then diag_report_line error "Node is DOWN — run: cd $NODE_DIR && docker compose up -d"; ADVICE=1; fi
-    if command -v nginx >/dev/null 2>&1 && ! mrm_nginx_running && [ -f "/etc/nginx/conf.d/panel_separate.conf" ]; then diag_report_line warn "Nginx is down but domain separation is configured"; ADVICE=1; fi
+    if command -v nginx >/dev/null 2>&1 && ! mrm_nginx_running; then diag_report_line warn "Start nginx or remove its configuration: systemctl start nginx"; ADVICE=1; fi
+    case "$DOCKER_INFO" in
+        not_installed) diag_report_line error "Install Docker before starting the panel/node"; ADVICE=1 ;;
+        stopped) diag_report_line error "Start Docker: systemctl start docker"; ADVICE=1 ;;
+    esac
     if [ "$PANEL_HERE" -eq 0 ] && [ "$NODE_HERE" -eq 0 ]; then diag_report_line warn "Install PasarGuard (panel or node) on this server, or run MRM on the right machine"; ADVICE=1; fi
-    [ "$ADVICE" -eq 0 ] && diag_report_line ok "No action needed"
+    [ "$ADVICE" -eq 0 ] && [ "$DIAG_ERRORS" -eq 0 ] && [ "$DIAG_WARNINGS" -eq 0 ] && diag_report_line ok "No action needed"
+    echo ""
+    ui_section "Overall Result"
+    if [ "$DIAG_ERRORS" -gt 0 ]; then
+        ui_result bad "STATUS: CRITICAL — $DIAG_ERRORS error(s), $DIAG_WARNINGS warning(s)"
+    elif [ "$DIAG_WARNINGS" -gt 0 ]; then
+        ui_result warn "STATUS: WARNING — $DIAG_WARNINGS warning(s)"
+    else
+        ui_result ok "STATUS: OK"
+    fi
     ui_note "Run 'mrm monitor' to set up Telegram alerts for service-down / CPU / disk."
     ui_pause
+    [ "$DIAG_ERRORS" -eq 0 ]
 }
 
 run_doctor_cli() {
     detect_active_panel > /dev/null
     ui_header "MRM Doctor" "$(cat "$CONFIG_FILE" 2>/dev/null || echo unknown) · $(date '+%Y-%m-%d %H:%M:%S')"
 
-    local DISK_INFO DISK_USAGE DISK_FREE RAM_INFO RAM_USED RAM_TOTAL RAM_PERCENT ERRORS
+    local DISK_INFO DISK_USAGE DISK_FREE RAM_INFO RAM_USED RAM_TOTAL RAM_PERCENT ERRORS=0 DOCKER_INFO
+    local DOCTOR_ERRORS=0 DOCTOR_WARNINGS=0
     DISK_INFO=$(mrm_check_disk)
     DISK_USAGE=$(echo "$DISK_INFO" | awk '{print $1}')
     DISK_FREE=$(echo "$DISK_INFO" | awk '{print $2}')
@@ -457,48 +516,87 @@ run_doctor_cli() {
     RAM_USED=$(echo "$RAM_INFO" | awk '{print $1}')
     RAM_TOTAL=$(echo "$RAM_INFO" | awk '{print $2}')
     RAM_PERCENT=$(echo "$RAM_INFO" | awk '{print $3}')
+    DOCKER_INFO="$(mrm_check_docker_health)"
 
     local PANEL_HERE=0 NODE_HERE=0
     mrm_panel_installed && PANEL_HERE=1
     mrm_node_installed && NODE_HERE=1
 
     if [ "$PANEL_HERE" -eq 1 ]; then
-        if mrm_panel_running; then ui_kv_state "Panel" ok "Running" "$PANEL_DIR"; else ui_kv_state "Panel" bad "Stopped" "$PANEL_DIR"; fi
+        if mrm_panel_running; then ui_kv_state "Panel" ok "Running" "$PANEL_DIR"
+        else ui_kv_state "Panel" bad "Stopped" "$PANEL_DIR"; DOCTOR_ERRORS=$((DOCTOR_ERRORS + 1)); fi
     elif [ "$NODE_HERE" -eq 1 ]; then
         ui_kv_state "Panel" off "Not on this server" "node-only server"
     else
         ui_kv_state "Panel" off "Not installed" "${PANEL_DIR:-}"
     fi
     if [ "$NODE_HERE" -eq 1 ]; then
-        if mrm_node_running; then ui_kv_state "Node" ok "Running" "$NODE_DIR"; else ui_kv_state "Node" bad "Stopped" "$NODE_DIR"; fi
+        if mrm_node_running; then ui_kv_state "Node" ok "Running" "$NODE_DIR"
+        else ui_kv_state "Node" bad "Stopped" "$NODE_DIR"; DOCTOR_ERRORS=$((DOCTOR_ERRORS + 1)); fi
     else
         ui_kv_state "Node" off "Not on this server"
     fi
-    if ! command -v nginx >/dev/null 2>&1; then ui_kv_state "Nginx" off "Not installed"
-    elif mrm_nginx_running; then ui_kv_state "Nginx" ok "Running"
-    else ui_kv_state "Nginx" warn "Not running"; fi
-    if command -v docker >/dev/null 2>&1; then ui_kv_state "Docker" ok "Installed"; else ui_kv_state "Docker" bad "Not installed"; fi
-    if [ "$DISK_USAGE" -gt 90 ] 2>/dev/null; then ui_kv_state "Disk" bad "${DISK_USAGE}% used" "${DISK_FREE} free"
-    elif [ "$DISK_USAGE" -gt 80 ] 2>/dev/null; then ui_kv_state "Disk" warn "${DISK_USAGE}% used" "${DISK_FREE} free"
-    else ui_kv_state "Disk" ok "${DISK_USAGE}% used" "${DISK_FREE} free"; fi
-    if [ "${RAM_PERCENT%.*}" -gt 90 ] 2>/dev/null; then ui_kv_state "RAM" warn "${RAM_USED}/${RAM_TOTAL} MB" "${RAM_PERCENT}%"
-    else ui_kv_state "RAM" ok "${RAM_USED}/${RAM_TOTAL} MB" "${RAM_PERCENT}%"; fi
+    if [ "$PANEL_HERE" -eq 0 ] && [ "$NODE_HERE" -eq 0 ]; then
+        DOCTOR_WARNINGS=$((DOCTOR_WARNINGS + 1))
+    fi
+
+    if ! command -v nginx >/dev/null 2>&1; then
+        ui_kv_state "Nginx" off "Not installed"
+        if mrm_domain_split_enabled; then DOCTOR_ERRORS=$((DOCTOR_ERRORS + 1)); fi
+    elif mrm_nginx_running; then
+        if nginx -t >/dev/null 2>&1; then
+            ui_kv_state "Nginx" ok "Running"
+        else
+            ui_kv_state "Nginx" bad "Running, invalid configuration"
+            DOCTOR_ERRORS=$((DOCTOR_ERRORS + 1))
+        fi
+    elif mrm_domain_split_enabled; then
+        ui_kv_state "Nginx" bad "Not running" "domain separation depends on it"
+        DOCTOR_ERRORS=$((DOCTOR_ERRORS + 1))
+    else
+        ui_kv_state "Nginx" warn "Not running"
+        DOCTOR_WARNINGS=$((DOCTOR_WARNINGS + 1))
+    fi
+
+    case "$DOCKER_INFO" in
+        not_installed)
+            ui_kv_state "Docker" bad "Not installed"; DOCTOR_ERRORS=$((DOCTOR_ERRORS + 1)) ;;
+        stopped)
+            ui_kv_state "Docker" bad "Daemon stopped or unreachable"; DOCTOR_ERRORS=$((DOCTOR_ERRORS + 1)) ;;
+        ok*)
+            ui_kv_state "Docker" ok "Daemon running" "$(echo "$DOCKER_INFO" | awk '{print $2}') containers" ;;
+        *)
+            ui_kv_state "Docker" bad "Health check failed"; DOCTOR_ERRORS=$((DOCTOR_ERRORS + 1)) ;;
+    esac
+
+    if [ "$DISK_USAGE" -gt 90 ] 2>/dev/null; then
+        ui_kv_state "Disk" bad "${DISK_USAGE}% used" "${DISK_FREE} free"; DOCTOR_ERRORS=$((DOCTOR_ERRORS + 1))
+    elif [ "$DISK_USAGE" -gt 80 ] 2>/dev/null; then
+        ui_kv_state "Disk" warn "${DISK_USAGE}% used" "${DISK_FREE} free"; DOCTOR_WARNINGS=$((DOCTOR_WARNINGS + 1))
+    else
+        ui_kv_state "Disk" ok "${DISK_USAGE}% used" "${DISK_FREE} free"
+    fi
+    if [ "${RAM_PERCENT%.*}" -gt 90 ] 2>/dev/null; then
+        ui_kv_state "RAM" warn "${RAM_USED}/${RAM_TOTAL} MB" "${RAM_PERCENT}%"; DOCTOR_WARNINGS=$((DOCTOR_WARNINGS + 1))
+    else
+        ui_kv_state "RAM" ok "${RAM_USED}/${RAM_TOTAL} MB" "${RAM_PERCENT}%"
+    fi
     if [ "$PANEL_HERE" -eq 1 ]; then
         ERRORS=$(mrm_check_panel_logs "$(get_panel_compose_file 2>/dev/null || true)")
-        if [ "$ERRORS" -gt 10 ] 2>/dev/null; then ui_kv_state "Panel logs" bad "$ERRORS errors" "last 100 lines"
-        elif [ "$ERRORS" -gt 0 ] 2>/dev/null; then ui_kv_state "Panel logs" warn "$ERRORS errors" "last 100 lines"
-        else ui_kv_state "Panel logs" ok "No errors" "last 100 lines"; fi
+        if [ "$ERRORS" -gt 10 ] 2>/dev/null; then
+            ui_kv_state "Panel logs" bad "$ERRORS errors" "last 100 lines"; DOCTOR_ERRORS=$((DOCTOR_ERRORS + 1))
+        elif [ "$ERRORS" -gt 0 ] 2>/dev/null; then
+            ui_kv_state "Panel logs" warn "$ERRORS errors" "last 100 lines"; DOCTOR_WARNINGS=$((DOCTOR_WARNINGS + 1))
+        else
+            ui_kv_state "Panel logs" ok "No errors" "last 100 lines"
+        fi
     fi
     echo ""
-    # The primary service is the panel where it is installed, otherwise the node.
-    local SERVICE_DOWN=0
-    if [ "$PANEL_HERE" -eq 1 ]; then mrm_panel_running || SERVICE_DOWN=1
-    elif [ "$NODE_HERE" -eq 1 ]; then mrm_node_running || SERVICE_DOWN=1; fi
-    if [ "$DISK_USAGE" -gt 90 ] 2>/dev/null || [ "$SERVICE_DOWN" -eq 1 ]; then
-        ui_result bad "STATUS: CRITICAL — action required"
+    if [ "$DOCTOR_ERRORS" -gt 0 ]; then
+        ui_result bad "STATUS: CRITICAL — $DOCTOR_ERRORS error(s), $DOCTOR_WARNINGS warning(s)"
         return 1
-    elif [ "$DISK_USAGE" -gt 80 ] 2>/dev/null || [ "${RAM_PERCENT%.*}" -gt 90 ] 2>/dev/null; then
-        ui_result warn "STATUS: WARNING"
+    elif [ "$DOCTOR_WARNINGS" -gt 0 ]; then
+        ui_result warn "STATUS: WARNING — $DOCTOR_WARNINGS warning(s)"
         return 0
     else
         ui_result ok "STATUS: OK"

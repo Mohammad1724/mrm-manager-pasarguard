@@ -1,5 +1,5 @@
 #!/bin/bash
-# MRM Manager v1.5.26
+# MRM Manager v1.5.27
 # domain_separator.sh — separate panel and subscription domains via nginx
 
 # ─── Shared libraries ────────────────────────────────────────────────────────
@@ -51,16 +51,25 @@ restart_nginx_checked() {
 restore_domain_separator_state() {
     local NGINX_BACKUP="$1"
     local CONFLICT_BACKUP="$2"
+    local staged="" rc=0
 
-    rm -f "$NGINX_CONF" 2>/dev/null || true
-
-    if [ -n "$NGINX_BACKUP" ] && [ -f "$NGINX_BACKUP" ]; then
-        cp "$NGINX_BACKUP" "$NGINX_CONF" 2>/dev/null || true
+    if [ -n "$NGINX_BACKUP" ]; then
+        [ -f "$NGINX_BACKUP" ] || return 1
+        staged="$(mktemp "$(dirname "$NGINX_CONF")/.panel_separate.conf.XXXXXX" 2>/dev/null)" || return 1
+        if ! cp "$NGINX_BACKUP" "$staged" 2>/dev/null || ! chmod 644 "$staged" 2>/dev/null || ! mv "$staged" "$NGINX_CONF" 2>/dev/null; then
+            rm -f "$staged" 2>/dev/null
+            return 1
+        fi
+    else
+        rm -f "$NGINX_CONF" 2>/dev/null || rc=1
     fi
 
-    if [ -n "$CONFLICT_BACKUP" ] && [ -f "$CONFLICT_BACKUP" ]; then
-        mv "$CONFLICT_BACKUP" "$PANEL_CONFLICT_CONF" 2>/dev/null || true
+    if [ -n "$CONFLICT_BACKUP" ]; then
+        if [ -e "$PANEL_CONFLICT_CONF" ] || ! mv "$CONFLICT_BACKUP" "$PANEL_CONFLICT_CONF" 2>/dev/null; then
+            rc=1
+        fi
     fi
+    return "$rc"
 }
 
 install_requirements() {
@@ -78,13 +87,23 @@ install_requirements() {
     fi
 
     if [ "$NEED_INSTALL" = true ]; then
-        apt update && apt install -y nginx certbot
+        if ! DEBIAN_FRONTEND=noninteractive apt-get update || ! DEBIAN_FRONTEND=noninteractive apt-get install -y nginx certbot; then
+            ui_error "Failed to install nginx/certbot"
+            return 1
+        fi
+        if ! command -v nginx >/dev/null 2>&1 || ! command -v certbot >/dev/null 2>&1; then
+            ui_error "nginx/certbot still missing after installation"
+            return 1
+        fi
         ui_success "Requirements installed"
     else
         ui_success "Requirements present (nginx, certbot)"
     fi
 
-    systemctl enable nginx > /dev/null 2>&1
+    if ! systemctl enable nginx > /dev/null 2>&1; then
+        ui_error "Failed to enable nginx"
+        return 1
+    fi
 }
 
 # MRM-045: make sure a valid LE certificate exists for a domain before
@@ -93,17 +112,44 @@ install_requirements() {
 #   2) broken profile skeleton-> back up + drop it (same as MRM-043)
 #   3) stale live dir         -> back up + remove it (same as MRM-042)
 #   4) otherwise issue fresh with the given email
+# Reuse only a cert that is unexpired, covers this exact domain (or a
+# one-label wildcard for it), and matches its private key.
+cert_reusable_for_domain() {
+    local dom="$1"
+    local cert="/etc/letsencrypt/live/$dom/fullchain.pem"
+    local key="/etc/letsencrypt/live/$dom/privkey.pem"
+    [ -s "$cert" ] && [ -s "$key" ] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1 || return 1
+    local cert_pub key_pub sans name parent
+    cert_pub="$(openssl x509 -in "$cert" -pubkey -noout 2>/dev/null)" || return 1
+    key_pub="$(openssl pkey -in "$key" -pubout 2>/dev/null)" || return 1
+    [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ] || return 1
+    sans="$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p')"
+    parent="${dom#*.}"
+    while IFS= read -r name; do
+        name="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+        [ "$name" = "$(printf '%s' "$dom" | tr '[:upper:]' '[:lower:]')" ] && return 0
+        [ "$name" = "*.$(printf '%s' "$parent" | tr '[:upper:]' '[:lower:]')" ] && return 0
+    done <<EOF_SANS
+$sans
+EOF_SANS
+    return 1
+}
+
 ensure_le_cert() {
     local dom="$1" email="$2"
     local le_full="/etc/letsencrypt/live/$dom/fullchain.pem"
 
-    if [[ -f "$le_full" ]] && declare -f get_cert_days_remaining >/dev/null 2>&1; then
-        local days
-        days=$(get_cert_days_remaining "$le_full" 2>/dev/null || echo 0)
-        if [[ "${days:-0}" -gt 0 ]]; then
-            ui_success "Existing certificate for $dom is valid (${days} days) — reusing it"
-            return 0
+    if [[ -f "$le_full" ]] && cert_reusable_for_domain "$dom"; then
+        local days=""
+        if declare -f get_cert_days_remaining >/dev/null 2>&1; then
+            days=$(get_cert_days_remaining "$le_full" 2>/dev/null || echo "")
         fi
+        ui_success "Existing certificate for $dom is valid${days:+ (${days} days)} and matches its key — reusing it"
+        return 0
+    elif [[ -f "$le_full" ]]; then
+        ui_warning "Existing certificate for $dom is expired, for another domain, or does not match its key — requesting a fresh one"
     fi
 
     if declare -f _renewal_profile_broken >/dev/null 2>&1 && _renewal_profile_broken "$dom"; then
@@ -121,7 +167,10 @@ ensure_le_cert() {
         fi
     fi
 
-    timeout 300 certbot certonly --standalone --non-interactive --agree-tos --email "$email" --preferred-challenges http -d "$dom"
+    local -a force_args=()
+    [ -f "$le_full" ] && force_args=(--force-renewal)
+    timeout 300 certbot certonly --standalone --non-interactive --agree-tos --email "$email" --preferred-challenges http "${force_args[@]}" -d "$dom" || return $?
+    cert_reusable_for_domain "$dom"
 }
 
 setup_domain_separation() {
@@ -145,7 +194,9 @@ setup_domain_separation() {
         init_logging || true
     fi
 
-    install_requirements
+    if ! install_requirements; then
+        pause; return 1
+    fi
 
     echo ""
 
@@ -283,7 +334,15 @@ setup_domain_separation() {
         PROXY_SSL_LINE=""
     fi
 
-    cat > "$NGINX_CONF" <<EOF
+    local NGINX_TMP
+    NGINX_TMP="$(mktemp "$(dirname "$NGINX_CONF")/.panel_separate.conf.XXXXXX" 2>/dev/null)"
+    if [ -z "$NGINX_TMP" ]; then
+        ui_error "Failed to create a temporary nginx config"
+        restore_domain_separator_state "$NGINX_BACKUP" "$CONFLICT_BACKUP" || ui_error "Rollback also failed — restore point/backup kept for manual recovery"
+        start_nginx_checked >/dev/null 2>&1 || true
+        pause; return 1
+    fi
+    if ! cat > "$NGINX_TMP" <<EOF
 # Admin Domain
 server {
     listen $PORT ssl;
@@ -301,6 +360,7 @@ $PROXY_SSL_LINE
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
     }
@@ -323,19 +383,37 @@ $PROXY_SSL_LINE
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
     }
 }
 EOF
+    then
+        rm -f "$NGINX_TMP"
+        ui_error "Failed to write the nginx configuration"
+        restore_domain_separator_state "$NGINX_BACKUP" "$CONFLICT_BACKUP" || ui_error "Rollback also failed — backup kept: $NGINX_BACKUP"
+        start_nginx_checked >/dev/null 2>&1 || true
+        pause; return 1
+    fi
+    if ! chmod 644 "$NGINX_TMP" || ! mv "$NGINX_TMP" "$NGINX_CONF"; then
+        rm -f "$NGINX_TMP"
+        ui_error "Failed to install the nginx configuration"
+        restore_domain_separator_state "$NGINX_BACKUP" "$CONFLICT_BACKUP" || ui_error "Rollback also failed — backup kept: $NGINX_BACKUP"
+        start_nginx_checked >/dev/null 2>&1 || true
+        pause; return 1
+    fi
 
     # Test and apply
     ui_step 4 4 "Testing and reloading nginx"
     if ! nginx -t >/dev/null 2>&1; then
         ui_error "nginx configuration test failed — reverting"
-        restore_domain_separator_state "$NGINX_BACKUP" "$CONFLICT_BACKUP"
+        if restore_domain_separator_state "$NGINX_BACKUP" "$CONFLICT_BACKUP"; then
+            rm -f "$NGINX_BACKUP" 2>/dev/null
+        else
+            ui_error "Rollback failed — previous config backup kept: $NGINX_BACKUP"
+        fi
         start_nginx_checked >/dev/null 2>&1 || systemctl start nginx >/dev/null 2>&1 || true
-        rm -f "$NGINX_BACKUP" 2>/dev/null
         pause; return
     fi
 
@@ -343,9 +421,12 @@ EOF
 
     if ! restart_nginx_checked; then
         ui_error "nginx restart failed — reverting"
-        restore_domain_separator_state "$NGINX_BACKUP" "$CONFLICT_BACKUP"
+        if restore_domain_separator_state "$NGINX_BACKUP" "$CONFLICT_BACKUP"; then
+            rm -f "$NGINX_BACKUP" 2>/dev/null
+        else
+            ui_error "Rollback failed — previous config backup kept: $NGINX_BACKUP"
+        fi
         start_nginx_checked >/dev/null 2>&1 || systemctl start nginx >/dev/null 2>&1 || true
-        rm -f "$NGINX_BACKUP" 2>/dev/null
         pause; return
     fi
 
@@ -371,11 +452,17 @@ edit_nginx_config_manually() {
     fi
 
     EDIT_BACKUP=$(mktemp /tmp/mrm-domain-edit.XXXXXX 2>/dev/null)
-    if [ -f "$NGINX_CONF" ] && [ -n "$EDIT_BACKUP" ]; then
-        cp "$NGINX_CONF" "$EDIT_BACKUP" 2>/dev/null || true
+    if [ -z "$EDIT_BACKUP" ] || { [ -f "$NGINX_CONF" ] && ! cp "$NGINX_CONF" "$EDIT_BACKUP" 2>/dev/null; }; then
+        ui_error "Failed to back up the nginx config — not editing"
+        rm -f "$EDIT_BACKUP" 2>/dev/null
+        pause; return 1
     fi
 
-    nano "$NGINX_CONF"
+    if ! nano "$NGINX_CONF"; then
+        ui_error "Editor failed — configuration left as-is"
+        rm -f "$EDIT_BACKUP" 2>/dev/null
+        pause; return 1
+    fi
 
     if restart_nginx_checked; then
         ui_success "nginx reloaded with the edited configuration"
@@ -386,10 +473,15 @@ edit_nginx_config_manually() {
         # so -f was always true and an EMPTY backup was copied instead of the
         # clean removal path when the config was newly created and invalid
         if [ -n "$EDIT_BACKUP" ] && [ -s "$EDIT_BACKUP" ]; then
-            cp "$EDIT_BACKUP" "$NGINX_CONF" 2>/dev/null || true
-            restart_nginx_checked >/dev/null 2>&1 || systemctl start nginx >/dev/null 2>&1 || true
+            if cp "$EDIT_BACKUP" "$NGINX_CONF" 2>/dev/null; then
+                restart_nginx_checked >/dev/null 2>&1 || systemctl start nginx >/dev/null 2>&1 || true
+            else
+                ui_error "Rollback failed — previous config backup kept: $EDIT_BACKUP"
+                EDIT_BACKUP=""
+            fi
         else
             rm -f "$NGINX_CONF" 2>/dev/null || true
+            restart_nginx_checked >/dev/null 2>&1 || systemctl start nginx >/dev/null 2>&1 || true
         fi
         pause
     fi
