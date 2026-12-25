@@ -66,8 +66,10 @@ mrm_self_update() {
 
     echo ""
     ui_step 1 3 "Resolving latest release"
+    # MRM-048: raw.githubusercontent caches for 5 minutes — without a
+    # cache-buster, "update" right after a release reinstalls the old one.
     if curl -fsSL --connect-timeout 10 --max-time 60 \
-        "$MRM_REPO_RAW/main/versions.conf" -o "$TMP_VERSION" 2>/dev/null; then
+        "$MRM_REPO_RAW/main/versions.conf?t=$(date +%s)" -o "$TMP_VERSION" 2>/dev/null; then
         TARGET_REF="v$(grep -E '^MRM_VERSION=' "$TMP_VERSION" 2>/dev/null | head -1 | cut -d'"' -f2)"
     fi
     rm -f "$TMP_VERSION"
@@ -183,7 +185,7 @@ mrm_home_subtitle() {
         fi
         return 0
     fi
-    printf 'Host: %s · Panel: %s · Data: %s' "$HOST" "$PANEL" "${DATA_DIR:-/var/lib/pasarguard}"
+    printf 'v%s · Host: %s · Panel: %s · Data: %s' "${MRM_VERSION:-?}" "$HOST" "$PANEL" "${DATA_DIR:-/var/lib/pasarguard}"
 }
 
 uninstall_mrm_manager() {

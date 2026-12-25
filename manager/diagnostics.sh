@@ -64,6 +64,12 @@ mrm_telegram_enabled() {
 }
 
 mrm_ssl_cert_count() {
+    # MRM-048: same source as the SSL menu (LE + panel + node + .cer),
+    # so the main menu and SSL menu never disagree on the count.
+    if declare -f discover_all_certificates >/dev/null 2>&1; then
+        discover_all_certificates 2>/dev/null | grep -c .
+        return
+    fi
     if [ -d "/etc/letsencrypt/live" ]; then
         find /etc/letsencrypt/live -mindepth 1 -maxdepth 1 -type d ! -name README 2>/dev/null | wc -l
     else
@@ -189,8 +195,8 @@ mrm_status_panel() {
 
     # Panel
     if [ "$PANEL_HERE" -eq 1 ]; then
-        if mrm_panel_running; then ui_kv_state "Panel" ok "Running" "$PANEL_NAME · $PANEL_DIR"
-        else ui_kv_state "Panel" bad "Stopped" "$PANEL_NAME · $PANEL_DIR"; fi
+        if mrm_panel_running; then ui_kv_state "Panel" ok "Running" "$PANEL_DIR"
+        else ui_kv_state "Panel" bad "Stopped" "$PANEL_DIR"; fi
     elif [ "$NODE_HERE" -eq 1 ]; then
         ui_kv_state "Panel" off "Not on this server" "node-only server"
     else
