@@ -1528,6 +1528,18 @@ else
     fail "ssl.sh: an MRM-046 important fix is missing"
 fi
 
+# 13.4e: SSL medium fixes (MRM-047)
+if grep -q '_cert_health_issue' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'already valid (not due yet)' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'webroot_map' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'CAA record that does not allow' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'iproute2' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'ANY matching record' "$PROJECT_DIR/manager/ssl.sh"; then
+    pass "ssl.sh: cert health, honest not-due, SAN match, CAA/ufw, multi-A DNS"
+else
+    fail "ssl.sh: an MRM-047 medium fix is missing"
+fi
+
 # 13.5: monitor.sh is role-aware (node-only servers are judged by the node, not a missing panel)
 if grep -q '^get_service_role()' "$PROJECT_DIR/manager/monitor.sh" && \
    grep -q '^get_node_status()' "$PROJECT_DIR/manager/monitor.sh" && \

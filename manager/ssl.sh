@@ -202,7 +202,7 @@ cleanup_on_exit() {
     done
     _CONTAINERS_STOPPED=()
 
-    rm -f /tmp/ssl-manager-*.tmp 2>/dev/null
+    rm -f /tmp/ssl-manager-*.tmp /tmp/ssl-manager-cb.* /tmp/ssl-manager-renewed.* 2>/dev/null
 
     exit $exit_code
 }
@@ -296,7 +296,15 @@ check_dependencies() {
     
     if [[ ${#missing[@]} -gt 0 ]]; then
         ui_error "Missing required tools: ${missing[*]}"
-        ui_cmd "apt install -y ${missing[*]}" "install them"
+        local pkgs=() m
+        for m in "${missing[@]}"; do
+            case "$m" in
+                ss) pkgs+=("iproute2") ;;
+                dig) pkgs+=("dnsutils") ;;
+                *) pkgs+=("$m") ;;
+            esac
+        done
+        ui_cmd "apt install -y ${pkgs[*]}" "install them"
         return 2
     fi
     
@@ -612,8 +620,10 @@ recreate_service() {
 
 # True (rc 0) when the TCP port has a local listener
 _port_in_use() {
-    local port="$1"
-    ss -tlnp 2>/dev/null | awk -v p=":${port}$" 'NR>1 && $4 ~ p { found = 1 } END { exit !found }'
+    local port="$1" out
+    # MRM-047: if ss itself fails, "no output" must not read as "port free"
+    out=$(ss -tlnp 2>/dev/null) || return 0
+    printf '%s\n' "$out" | awk -v p=":${port}$" 'NR>1 && $4 ~ p { found = 1 } END { exit !found }'
 }
 
 check_port_availability() {
@@ -731,11 +741,14 @@ all_records_match_server() {
     shift
     local dns_address
 
+    # MRM-047: ANY matching record is enough — a healthy domain may carry
+    # several A records (load balance / failover); requiring all of them
+    # to be this server rejected valid domains.
     for dns_address in "$@"; do
-        [[ "$dns_address" == "$server_address" ]] || return 1
+        [[ "$dns_address" == "$server_address" ]] && return 0
     done
 
-    return 0
+    return 1
 }
 
 validate_domain_dns() {
@@ -842,6 +855,31 @@ get_cert_days_remaining() {
 }
 
 # Get certificate status based on days remaining
+# MRM-047: real health, not just expiry — cert must already be valid and
+# its private key (when present beside it) must match. Echoes BROKEN or "".
+_cert_health_issue() {
+    local cert_path="$1" key_path="${2:-}"
+    openssl x509 -noout -in "$cert_path" >/dev/null 2>&1 || { echo "BROKEN"; return; }
+    if ! openssl x509 -noout -checkend 0 -in "$cert_path" >/dev/null 2>&1; then
+        : # expired is reported via days/status, not here
+    fi
+    local start_epoch now_epoch
+    start_epoch=$(date -d "$(openssl x509 -noout -startdate -in "$cert_path" 2>/dev/null | cut -d= -f2)" +%s 2>/dev/null)
+    now_epoch=$(date +%s)
+    if [[ -n "$start_epoch" && "$start_epoch" -gt "$now_epoch" ]]; then
+        echo "BROKEN"; return
+    fi
+    if [[ -n "$key_path" && -f "$key_path" ]]; then
+        local cert_pub key_pub
+        cert_pub=$(openssl x509 -noout -pubkey -in "$cert_path" 2>/dev/null)
+        key_pub=$(openssl pkey -pubout -in "$key_path" 2>/dev/null)
+        if [[ -z "$cert_pub" || "$cert_pub" != "$key_pub" ]]; then
+            echo "BROKEN"; return
+        fi
+    fi
+    echo ""
+}
+
 get_cert_status() {
     local days="$1"
     
@@ -856,7 +894,7 @@ get_cert_status() {
 # Get color for status
 get_status_color() {
     case "$1" in
-        EXPIRED|CRITICAL) echo "$RED" ;;
+        EXPIRED|CRITICAL|BROKEN) echo "$RED" ;;
         WARNING) echo "$YELLOW" ;;
         VALID) echo "$GREEN" ;;
         *) echo "$NC" ;;
@@ -911,7 +949,8 @@ discover_all_certificates() {
             local days status
             days=$(get_cert_days_remaining "$cert_path")
             status=$(get_cert_status "$days")
-            
+            [[ -n "$(_cert_health_issue "$cert_path" "$dir/privkey.pem")" ]] && status="BROKEN"
+
             results+=("le|$domain|$cert_path|$days|$status")
             seen_domains["$domain"]=1
             seen_days["$domain"]="$days"
@@ -935,6 +974,7 @@ discover_all_certificates() {
                 continue
             fi
             status=$(get_cert_status "$days")
+            [[ -n "$(_cert_health_issue "$cert_path" "$dir/privkey.pem")" ]] && status="BROKEN"
 
             results+=("panel|$domain|$cert_path|$days|$status")
             seen_days["$domain"]="$days"
@@ -959,6 +999,7 @@ discover_all_certificates() {
                 continue
             fi
             status=$(get_cert_status "$days")
+            [[ -n "$(_cert_health_issue "$cert_path" "$dir/privkey.pem")" ]] && status="BROKEN"
 
             results+=("node|$domain|$cert_path|$days|$status")
             seen_days["$domain"]="$days"
@@ -1007,6 +1048,7 @@ discover_all_certificates() {
                 continue
             fi
             cer_status=$(get_cert_status "$cer_days")
+            [[ -n "$(_cert_health_issue "$cer_file" "$cer_file.key")" ]] && cer_status="BROKEN"
             results+=("$cert_label|$cer_domain|$cer_file|$cer_days|$cer_status")
             seen_domains["$cer_domain"]=1
             seen_days["$cer_domain"]="$cer_days"
@@ -1265,16 +1307,21 @@ _find_renewal_name_for_domain() {
     local domain="$1" conf name tok
     for conf in /etc/letsencrypt/renewal/*.conf; do
         [[ -f "$conf" ]] || continue
-        # Extract all domain-like tokens from the profile and exact-match
-        # (webroot_map keys hold every domain the cert covers; exact
-        # comparison avoids regex-escaping pitfalls)
+        # MRM-047: match only real coverage — the profile name itself and
+        # webroot_map keys. Scanning every token also matched the account
+        # email domain / webroot paths and could renew the wrong cert.
+        name=$(basename "$conf" .conf)
+        if [[ "$name" == "$domain" ]]; then
+            printf '%s\n' "$name"
+            return 0
+        fi
         while IFS= read -r tok; do
+            tok=$(printf '%s' "$tok" | sed -E 's/^[[:space:]]*//; s/[[:space:]]*=.*$//')
             if [[ "$tok" == "$domain" ]]; then
-                name=$(basename "$conf" .conf)
                 printf '%s\n' "$name"
                 return 0
             fi
-        done < <(grep -oE '[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+' "$conf" 2>/dev/null)
+        done < <(sed -n '/^\[\[webroot_map\]\]/,/^\[/p' "$conf" 2>/dev/null | grep -E '=')
     done
     return 1
 }
@@ -1464,6 +1511,20 @@ _renew_le_certificates() {
         fi
     fi
 
+    # MRM-047: CAA can block Let's Encrypt even with perfect DNS
+    if command -v dig >/dev/null 2>&1; then
+        for domain in "${domains[@]}"; do
+            local caa
+            caa=$(dig +short +timeout="$DNS_TIMEOUT" CAA "$domain" 2>/dev/null)
+            if [[ -n "$caa" ]] && ! printf '%s' "$caa" | grep -qi 'letsencrypt.org'; then
+                ui_warning "$domain has a CAA record that does not allow letsencrypt.org — renewal will be refused."
+            fi
+        done
+    fi
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+        ufw allow "$HTTP_PORT/tcp" >/dev/null 2>&1 && log_info "ufw: allowed $HTTP_PORT/tcp for HTTP-01"
+    fi
+
     ui_step 1 3 "Stopping web services"
     stop_web_services
 
@@ -1492,7 +1553,7 @@ _renew_le_certificates() {
         auth=$(_cert_authenticator "$renew_name")
 
         rc=0
-        if [[ "$auth" == dns-* ]]; then
+        if [[ -n "$auth" && "$auth" != "standalone" ]]; then # MRM-047: keep saved authenticator
             _certbot renew --cert-name "$renew_name" --non-interactive >"$tmp_out" 2>&1 || rc=$?
         else
             _certbot renew --cert-name "$renew_name" --standalone --non-interactive >"$tmp_out" 2>&1 || rc=$?
@@ -1532,7 +1593,7 @@ _renew_le_certificates() {
                 san_covered=1
                 auth=$(_cert_authenticator "$renew_name")
                 rc=0
-                if [[ "$auth" == dns-* ]]; then
+                if [[ -n "$auth" && "$auth" != "standalone" ]]; then # MRM-047: keep saved authenticator
                     _certbot renew --cert-name "$renew_name" --non-interactive >"$tmp_out" 2>&1 || rc=$?
                 else
                     _certbot renew --cert-name "$renew_name" --standalone --non-interactive >"$tmp_out" 2>&1 || rc=$?
@@ -1561,7 +1622,10 @@ _renew_le_certificates() {
             fi
         fi
 
-        if [[ $rc -eq 0 ]]; then
+        if [[ $rc -eq 0 ]] && grep -qiE 'not yet due|no renewals were attempted' "$tmp_out"; then
+            ui_task_done ok "$domain already valid (not due yet)"
+            log_info "Not due yet: $domain"
+        elif [[ $rc -eq 0 ]]; then
             ui_task_done ok "$domain renewed"
             if [[ $san_covered -eq 1 ]]; then
                 log_success "Renewed via cert '$renew_name' (covers $domain)"
@@ -1591,8 +1655,8 @@ _renew_le_certificates() {
     restore_services
     # Only restart panel/node when something actually renewed (fresh certs to load)
     if [[ $renewed -gt 0 ]]; then
-        restart_panel_services "panel"
-        restart_panel_services "node"
+        restart_panel_services "panel" || ui_warning "Panel did not restart — it still serves the old certificate until restarted."
+        restart_panel_services "node" || ui_warning "Node did not restart — it still serves the old certificate until restarted."
     fi
 
     echo ""
@@ -1625,7 +1689,8 @@ _request_new_certificates() {
     # Get email
     local email=""
     local saved_email
-    saved_email=$(grep -h "email" /etc/letsencrypt/renewal/*.conf 2>/dev/null | head -1 | cut -d'=' -f2 | tr -d ' ')
+    saved_email=$(grep -hE '^[[:space:]]*email[[:space:]]*=' /etc/letsencrypt/renewal/*.conf 2>/dev/null | head -1 | cut -d= -f2 | tr -d ' "')
+    validate_email "${saved_email:-}" || saved_email=""
 
     if [[ -n "$saved_email" ]]; then
         ui_kv "Saved email" "$saved_email"
