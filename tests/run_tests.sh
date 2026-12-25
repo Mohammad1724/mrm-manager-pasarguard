@@ -1498,6 +1498,22 @@ else
     fail "ssl.sh: reissue prompt can hang invisibly with services stopped (MRM-044)"
 fi
 
+# 13.4c: SSL critical fixes (MRM-045)
+if ! grep -q 'fuser -k' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'SSL_STATE_FILE' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q "trap 'exit 129' HUP" "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'recover_stopped_services' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'chmod 700 "$SSL_BACKUP_DIR"' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'ssh -n -o ConnectTimeout' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'flock -n 9' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q '_atomic_copy_pair' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'domain.cer.key' "$PROJECT_DIR/manager/ssl.sh" && \
+   grep -q 'will be SKIPPED' "$PROJECT_DIR/manager/ssl.sh"; then
+    pass "ssl.sh: no unknown-listener kill, state recovery, private backups, sync stdin, cron lock"
+else
+    fail "ssl.sh: an MRM-045 critical fix is missing"
+fi
+
 # 13.5: monitor.sh is role-aware (node-only servers are judged by the node, not a missing panel)
 if grep -q '^get_service_role()' "$PROJECT_DIR/manager/monitor.sh" && \
    grep -q '^get_node_status()' "$PROJECT_DIR/manager/monitor.sh" && \

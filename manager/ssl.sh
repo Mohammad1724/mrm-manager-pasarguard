@@ -19,6 +19,9 @@ readonly SSL_LOG_FILE="${SSL_LOG_DIR}/ssl-manager.log"
 readonly CERTBOT_DEBUG_LOG="${SSL_LOG_DIR}/certbot-debug.log"
 readonly SERVERS_FILE="${SERVERS_FILE:-/opt/mrm-manager/ssl-servers.conf}"
 readonly SSL_BACKUP_DIR="${SSL_BACKUP_DIR:-/opt/mrm-manager/ssl-backups}"
+# MRM-045: stopped services/containers are recorded on disk so a crash,
+# SSH drop or reboot mid-renewal can still restore them on next start.
+readonly SSL_STATE_FILE="${SSL_STATE_FILE:-/opt/mrm-manager/ssl-stopped.state}"
 # Module directory: explicit CONFIG_DIR, then MRM_DIR, then wherever this file
 # lives, then the default install path (same rule as the other modules).
 if [ -z "${CONFIG_DIR:-}" ]; then
@@ -107,6 +110,8 @@ init_logging() {
         ui_error "Cannot create log directories"
         return 1
     }
+    # MRM-045: backups hold private keys — dirs must not be world-readable
+    chmod 700 "$SSL_LOG_DIR" "$SSL_BACKUP_DIR" 2>/dev/null
     touch "$SSL_LOG_FILE" 2>/dev/null || return 1
     chmod 640 "$SSL_LOG_FILE" 2>/dev/null
 }
@@ -128,37 +133,84 @@ log_debug() { [[ "${DEBUG:-0}" == "1" ]] && log_message "DEBUG" "$1"; }
 
 # ─── Cleanup & Signal Handling ─────────────────────────────────────────
 
+# MRM-045: persist what we stopped (service|name / container|name lines)
+_state_record() {
+    mkdir -p "$(dirname "$SSL_STATE_FILE")" 2>/dev/null
+    printf '%s|%s\n' "$1" "$2" >> "$SSL_STATE_FILE" 2>/dev/null
+    chmod 600 "$SSL_STATE_FILE" 2>/dev/null
+}
+_state_forget() {
+    [[ -f "$SSL_STATE_FILE" ]] || return 0
+    grep -vxF "$1|$2" "$SSL_STATE_FILE" > "$SSL_STATE_FILE.tmp" 2>/dev/null
+    mv "$SSL_STATE_FILE.tmp" "$SSL_STATE_FILE" 2>/dev/null
+    [[ -s "$SSL_STATE_FILE" ]] || rm -f "$SSL_STATE_FILE"
+}
+
+# MRM-045: a previous run died mid-renewal (crash / SSH drop / reboot) —
+# start whatever it left stopped, then clear the record.
+recover_stopped_services() {
+    [[ -s "$SSL_STATE_FILE" ]] || return 0
+    local kind name
+    ui_warning "A previous SSL run left services stopped — restoring them now:"
+    while IFS='|' read -r kind name; do
+        [[ -n "$name" ]] || continue
+        case "$kind" in
+            service)
+                if systemctl start "$name" 2>/dev/null; then
+                    ui_task_done ok "$name started"
+                else
+                    ui_task_done bad "$name did NOT start — run: systemctl start $name"
+                fi ;;
+            container)
+                if docker start "$name" >/dev/null 2>&1; then
+                    ui_task_done ok "container $name started"
+                else
+                    ui_task_done bad "container $name did NOT start — run: docker start $name"
+                fi ;;
+        esac
+    done < "$SSL_STATE_FILE"
+    rm -f "$SSL_STATE_FILE"
+    echo ""
+}
+
 cleanup_on_exit() {
     local exit_code=$?
-    
-    # Restore all stopped services
+    # MRM-045: ignore further signals so a second Ctrl+C cannot cut the
+    # restore loop in half
+    trap '' INT TERM HUP
+
+    local service container
     for service in "${_SERVICES_STOPPED[@]}"; do
-        if [[ -n "$service" ]]; then
-            systemctl start "$service" 2>/dev/null
+        [[ -n "$service" ]] || continue
+        if systemctl start "$service" 2>/dev/null; then
             log_info "Restored service: $service"
+            _state_forget service "$service"
+        else
+            log_error "FAILED to restore service: $service (kept in $SSL_STATE_FILE)"
         fi
     done
     _SERVICES_STOPPED=()
-    
-    # Restore stopped Docker containers (MRM-037)
-    local container
+
     for container in "${_CONTAINERS_STOPPED[@]}"; do
-        if [[ -n "$container" ]]; then
-            docker start "$container" >/dev/null 2>&1
+        [[ -n "$container" ]] || continue
+        if docker start "$container" >/dev/null 2>&1; then
             log_info "Restored container: $container"
+            _state_forget container "$container"
+        else
+            log_error "FAILED to restore container: $container (kept in $SSL_STATE_FILE)"
         fi
     done
     _CONTAINERS_STOPPED=()
-    
-    # Remove temp files
+
     rm -f /tmp/ssl-manager-*.tmp 2>/dev/null
-    
+
     exit $exit_code
 }
 
 trap cleanup_on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # ─── Input Validation & Sanitization ───────────────────────────────────
 
@@ -323,6 +375,7 @@ stop_service() {
     if systemctl is-active --quiet "$service" 2>/dev/null; then
         if systemctl stop "$service" 2>/dev/null; then
             _SERVICES_STOPPED+=("$service")
+            _state_record service "$service"
             log_info "Stopped service: $service"
             return 0
         else
@@ -344,6 +397,7 @@ start_service() {
             [[ "$s" != "$service" ]] && new_list+=("$s")
         done
         _SERVICES_STOPPED=("${new_list[@]}")
+        _state_forget service "$service"
         log_info "Started service: $service"
         return 0
     fi
@@ -370,10 +424,11 @@ stop_web_services() {
         _stop_docker_listeners
     fi
     
-    # 3) Last resort: non-container processes still on the port
-    if command -v fuser &>/dev/null && _port_in_use "$HTTP_PORT"; then
-        log_warning "Port $HTTP_PORT still busy after stopping known services — killing residual listener(s)"
-        fuser -k "${HTTP_PORT}/tcp" 2>/dev/null
+    # 3) MRM-045: NEVER kill an unknown listener on the port — it might be
+    # an Xray inbound or the user's own app, and nothing would restart it.
+    # The port check after this reports it and the flow aborts cleanly.
+    if _port_in_use "$HTTP_PORT"; then
+        log_warning "Port $HTTP_PORT still busy after stopping known services — not killing the unknown listener"
     fi
     
     # Wait for ports to be released
@@ -408,6 +463,7 @@ _stop_docker_listeners() {
         if [[ "$ports" == *":${HTTP_PORT}->"* ]]; then
             if docker stop -t 10 "$name" >/dev/null 2>&1; then
                 _CONTAINERS_STOPPED+=("$name")
+                _state_record container "$name"
                 log_info "Stopped container (publishes :$HTTP_PORT): $name"
             fi
         fi
@@ -420,6 +476,7 @@ _stop_docker_listeners() {
         if [[ -n "$cname" && " ${_CONTAINERS_STOPPED[*]:-} " != *" $cname "* ]]; then
             if docker stop -t 10 "$cname" >/dev/null 2>&1; then
                 _CONTAINERS_STOPPED+=("$cname")
+                _state_record container "$cname"
                 log_info "Stopped container (host listener :$HTTP_PORT): $cname"
             fi
         fi
@@ -431,7 +488,10 @@ restore_services() {
     local -a services_to_restore=("${_SERVICES_STOPPED[@]}")
     
     for service in "${services_to_restore[@]}"; do
-        start_service "$service"
+        if ! start_service "$service"; then
+            log_error "Failed to start service: $service"
+            ui_error "Service $service did not start — run: systemctl start $service"
+        fi
     done
     
     # Containers: `docker start` (compose restart would fail on stopped
@@ -443,6 +503,7 @@ restore_services() {
     for container in "${containers_to_restore[@]}"; do
         if docker start "$container" >/dev/null 2>&1; then
             log_info "Started container: $container"
+            _state_forget container "$container"
         else
             log_error "Failed to start container: $container"
             ui_error "Container $container did not start — run: docker start $container"
@@ -828,6 +889,10 @@ _env_cert_domain() {
 discover_all_certificates() {
     local -a results=()
     local -A seen_domains=()
+    # MRM-045: remember the best days seen per domain; a panel/node copy
+    # that expires SOONER than the LE cert is still reported — otherwise a
+    # fresh LE cert hides the expired copy the panel actually serves.
+    local -A seen_days=()
     
     # 1. Let's Encrypt certificates
     if [[ -d "/etc/letsencrypt/live" ]]; then
@@ -846,6 +911,7 @@ discover_all_certificates() {
             
             results+=("le|$domain|$cert_path|$days|$status")
             seen_domains["$domain"]=1
+            seen_days["$domain"]="$days"
         done
     fi
     
@@ -856,17 +922,19 @@ discover_all_certificates() {
             local domain
             domain=$(basename "$dir")
             
-            # Skip if already seen
-            [[ -n "${seen_domains[$domain]}" ]] && continue
-            
             local cert_path="$dir/fullchain.pem"
             [[ ! -f "$cert_path" ]] && continue
-            
+
             local days status
             days=$(get_cert_days_remaining "$cert_path")
+            # Skip only when an equal-or-better copy was already reported
+            if [[ -n "${seen_domains[$domain]}" && "$days" -ge "${seen_days[$domain]:-99999}" ]]; then
+                continue
+            fi
             status=$(get_cert_status "$days")
-            
+
             results+=("panel|$domain|$cert_path|$days|$status")
+            seen_days["$domain"]="$days"
             seen_domains["$domain"]=1
         done
     fi
@@ -878,16 +946,19 @@ discover_all_certificates() {
             local domain
             domain=$(basename "$dir")
             
-            [[ -n "${seen_domains[$domain]}" ]] && continue
-            
             local cert_path="$dir/fullchain.pem"
             [[ ! -f "$cert_path" ]] && continue
-            
+
             local days status
             days=$(get_cert_days_remaining "$cert_path")
+            # Skip only when an equal-or-better copy was already reported
+            if [[ -n "${seen_domains[$domain]}" && "$days" -ge "${seen_days[$domain]:-99999}" ]]; then
+                continue
+            fi
             status=$(get_cert_status "$days")
-            
+
             results+=("node|$domain|$cert_path|$days|$status")
+            seen_days["$domain"]="$days"
         done
     fi
 
@@ -928,11 +999,14 @@ discover_all_certificates() {
         for cer_file in "$cert_base"/*.cer; do
             [[ -f "$cer_file" ]] || continue
             cer_domain=$(basename "$cer_file" .cer)
-            [[ -n "${seen_domains[$cer_domain]}" ]] && continue
             cer_days=$(get_cert_days_remaining "$cer_file")
+            if [[ -n "${seen_domains[$cer_domain]}" && "$cer_days" -ge "${seen_days[$cer_domain]:-99999}" ]]; then
+                continue
+            fi
             cer_status=$(get_cert_status "$cer_days")
             results+=("$cert_label|$cer_domain|$cer_file|$cer_days|$cer_status")
             seen_domains["$cer_domain"]=1
+            seen_days["$cer_domain"]="$cer_days"
         done
     done
 
@@ -1058,12 +1132,17 @@ renew_expiring_certificates() {
         # Flat/default entries have no real domain to renew (MRM-033)
         [[ "$source" != "le" && "$domain" == "default" ]] && continue
         if [[ "$days" -le "$EXPIRY_WARNING_DAYS" ]]; then
-            domain_info["$domain"]="$days|$status"
-            
+            # MRM-045: the same domain may appear twice (fresh LE + stale
+            # panel copy) — renew it once, via LE when LE knows it.
             if [[ "$source" == "le" ]]; then
+                [[ " ${le_domains[*]:-} " == *" $domain "* ]] && continue
                 le_domains+=("$domain")
+                domain_info["$domain"]="$days|$status"
             else
+                [[ " ${le_domains[*]:-} " == *" $domain "* ]] && continue
+                [[ " ${panel_only_domains[*]:-} " == *" $domain "* ]] && continue
                 panel_only_domains+=("$domain")
+                domain_info["$domain"]="$days|$status"
             fi
         fi
     done < <(discover_all_certificates)
@@ -1296,13 +1375,32 @@ _renew_le_certificates() {
     done
     if [[ ${#dns_bad[@]} -gt 0 ]]; then
         echo ""
-        ui_warning "DNS pre-check — these are likely to fail:"
+        ui_warning "DNS pre-check — these point elsewhere and will be SKIPPED:"
         local bad_entry
         for bad_entry in "${dns_bad[@]}"; do
             ui_bullet "$bad_entry"
         done
-        ui_note "Renewal continues anyway — it only works if HTTP actually reaches this server."
+        ui_note "Fix their DNS to this server, then renew again."
         echo ""
+        if ! ui_confirm "Skip these and renew the rest?" y; then
+            ui_warning "Continuing with all domains — mismatched ones will likely fail."
+            dns_bad=()
+        fi
+        # MRM-045: a domain pointing at another server must not hold web
+        # services down for everyone else while certbot fails on it.
+        local -a kept_domains=()
+        for domain in "${domains[@]}"; do
+            local is_bad=0
+            for bad_entry in "${dns_bad[@]}"; do
+                [[ "$bad_entry" == "$domain — "* ]] && is_bad=1
+            done
+            [[ $is_bad -eq 0 ]] && kept_domains+=("$domain")
+        done
+        [[ ${#dns_bad[@]} -gt 0 ]] && domains=("${kept_domains[@]}")
+        if [[ ${#domains[@]} -eq 0 ]]; then
+            ui_error "No domain points to this server — nothing renewed, services untouched."
+            return 1
+        fi
     fi
 
     # MRM-041: missing renewal profile pre-check — say it before we stop services
@@ -1598,29 +1696,56 @@ _request_new_certificates() {
 
 # ─── Helper: Update Certificate Paths ──────────────────────────────────
 
+# MRM-045: copy a cert/key pair atomically — stage both next to the target,
+# then rename. A failure midway can never leave a mismatched pair behind.
+_atomic_copy_pair() {
+    local src_dir="$1" dest_dir="$2" cert_name="${3:-fullchain.pem}" key_name="${4:-privkey.pem}"
+    [[ -f "$src_dir/fullchain.pem" && -f "$src_dir/privkey.pem" && -d "$dest_dir" ]] || return 1
+    cp -L "$src_dir/fullchain.pem" "$dest_dir/.$cert_name.mrm-new" 2>/dev/null || return 1
+    if ! cp -L "$src_dir/privkey.pem" "$dest_dir/.$key_name.mrm-new" 2>/dev/null; then
+        rm -f "$dest_dir/.$cert_name.mrm-new"
+        return 1
+    fi
+    chmod 644 "$dest_dir/.$cert_name.mrm-new" 2>/dev/null
+    chmod 600 "$dest_dir/.$key_name.mrm-new" 2>/dev/null
+    mv -f "$dest_dir/.$cert_name.mrm-new" "$dest_dir/$cert_name" || return 1
+    mv -f "$dest_dir/.$key_name.mrm-new" "$dest_dir/$key_name" || return 1
+    return 0
+}
+
 _update_cert_paths() {
     local domain="$1"
     local le_path="/etc/letsencrypt/live/$domain"
-    
+    local rc=0 base label
+
     [[ ! -d "$le_path" ]] && return 1
-    
-    # Update panel certs
-    if [[ -d "$PANEL_DEF_CERTS/$domain" ]]; then
-        cp -L "$le_path/fullchain.pem" "$PANEL_DEF_CERTS/$domain/" 2>/dev/null
-        cp -L "$le_path/privkey.pem" "$PANEL_DEF_CERTS/$domain/" 2>/dev/null
-        chmod 644 "$PANEL_DEF_CERTS/$domain/fullchain.pem" 2>/dev/null
-        chmod 600 "$PANEL_DEF_CERTS/$domain/privkey.pem" 2>/dev/null
-        ui_task_note "panel copy updated: $PANEL_DEF_CERTS/$domain"
-    fi
-    
-    # Update node certs
-    if [[ -d "$NODE_DEF_CERTS/$domain" && "$NODE_DEF_CERTS" != "$PANEL_DEF_CERTS" ]]; then
-        cp -L "$le_path/fullchain.pem" "$NODE_DEF_CERTS/$domain/" 2>/dev/null
-        cp -L "$le_path/privkey.pem" "$NODE_DEF_CERTS/$domain/" 2>/dev/null
-        chmod 644 "$NODE_DEF_CERTS/$domain/fullchain.pem" 2>/dev/null
-        chmod 600 "$NODE_DEF_CERTS/$domain/privkey.pem" 2>/dev/null
-        ui_task_note "node copy updated: $NODE_DEF_CERTS/$domain"
-    fi
+
+    for base in "$PANEL_DEF_CERTS" "$NODE_DEF_CERTS"; do
+        [[ -n "$base" && -d "$base" ]] || continue
+        [[ "$base" == "$PANEL_DEF_CERTS" ]] && label="panel" || label="node"
+        # per-domain directory layout
+        if [[ -d "$base/$domain" ]]; then
+            if _atomic_copy_pair "$le_path" "$base/$domain"; then
+                ui_task_note "$label copy updated: $base/$domain"
+            else
+                ui_error "Could not update $label copy: $base/$domain"
+                rc=1
+            fi
+        fi
+        # MRM-045: official flat layout <domain>.cer + <domain>.cer.key —
+        # without this the panel keeps serving the expired cert after a
+        # "successful" renewal.
+        if [[ -f "$base/$domain.cer" ]]; then
+            if _atomic_copy_pair "$le_path" "$base" "$domain.cer" "$domain.cer.key"; then
+                ui_task_note "$label copy updated: $base/$domain.cer"
+            else
+                ui_error "Could not update $label copy: $base/$domain.cer"
+                rc=1
+            fi
+        fi
+        [[ "$NODE_DEF_CERTS" == "$PANEL_DEF_CERTS" ]] && break
+    done
+    return $rc
 }
 
 # ─── Renew Specific Certificate ────────────────────────────────────────
@@ -1852,7 +1977,7 @@ _request_certificate() {
     ui_note "This can take up to two minutes."
     
     # shellcheck disable=SC2086
-    if certbot certonly --standalone \
+    if _certbot certonly --standalone \
         --non-interactive --agree-tos \
         --email "$email" \
         --preferred-challenges http \
@@ -2073,7 +2198,7 @@ _sync_to_server() {
     local remote_path="$remote_base/$domain"
     
     # Create directory
-    if ! ssh -o ConnectTimeout="$SSH_TIMEOUT" -o BatchMode=yes -p "$port" \
+    if ! ssh -n -o ConnectTimeout="$SSH_TIMEOUT" -o BatchMode=yes -p "$port" \
          "$user@$host" "mkdir -p '$remote_path'" 2>/dev/null; then
         log_error "Failed to create directory on $host"
         return 1
@@ -2082,21 +2207,24 @@ _sync_to_server() {
     # Copy files
     if ! scp -o ConnectTimeout="$SSH_TIMEOUT" -o BatchMode=yes -P "$port" \
          "$local_path/fullchain.pem" "$local_path/privkey.pem" \
-         "$user@$host:$remote_path/" 2>/dev/null; then
+         "$user@$host:$remote_path/" </dev/null 2>/dev/null; then
         log_error "Failed to copy files to $host"
         return 1
     fi
     
     # Set permissions and restart
-    ssh -o BatchMode=yes -p "$port" "$user@$host" "
+    if ! ssh -n -o BatchMode=yes -p "$port" "$user@$host" "
         chmod 644 '$remote_path/fullchain.pem' 2>/dev/null
         chmod 600 '$remote_path/privkey.pem' 2>/dev/null
         if [[ -n '$panel' && '$panel' != 'custom' ]]; then
             cd /opt/$panel 2>/dev/null && docker compose restart 2>/dev/null || \
             systemctl restart $panel 2>/dev/null
         fi
-    " 2>/dev/null
-    
+    " 2>/dev/null; then
+        log_error "Remote chmod/restart failed on $host"
+        return 1
+    fi
+
     log_success "Synced $domain to $host"
     return 0
 }
@@ -2422,6 +2550,8 @@ backup_certificates() {
     local backup_path="$SSL_BACKUP_DIR/$backup_name"
 
     mkdir -p "$backup_path" || { ui_error "Cannot create $backup_path"; pause; return; }
+    # MRM-045: the archive holds every private key — root-only, always
+    chmod 700 "$SSL_BACKUP_DIR" "$backup_path" 2>/dev/null
 
     # Backup Let's Encrypt
     if [[ -d "/etc/letsencrypt" ]]; then
@@ -2448,6 +2578,7 @@ backup_certificates() {
         return 1
     fi
     rm -rf "$backup_path"
+    chmod 600 "$SSL_BACKUP_DIR/$backup_name.tar.gz" 2>/dev/null
 
     local final_path="$SSL_BACKUP_DIR/$backup_name.tar.gz"
     local size
@@ -2499,48 +2630,54 @@ setup_auto_renewal() {
 # Auto-Renewal' after updating MRM.
 
 source /opt/mrm-manager/ssl.sh
-PANEL_CERTS="$PANEL_DEF_CERTS"
-NODE_CERTS="$NODE_DEF_CERTS"
+
+# MRM-045: never overlap with a manual renewal or another cron run
+exec 9>/var/lock/mrm-ssl-auto-renew.lock
+if ! flock -n 9; then
+    echo "another SSL renewal is running — skipping"
+    exit 0
+fi
 
 init_logging || exit 1
+recover_stopped_services
 detect_active_panel > /dev/null
 log_info "Auto-renew started (panel: ${PANEL_DIR:-?})"
 
 stop_web_services
 
+# MRM-045: _certbot caps each run at 300s — a hung validation can no
+# longer leave web services stopped forever. The deploy hook marks that
+# at least one certificate actually renewed.
+RENEWED_FLAG=\$(mktemp /tmp/ssl-manager-renewed.XXXXXX)
+rm -f "\$RENEWED_FLAG"
 # Pass 1: HTTP-01 with standalone (web servers + port-80 containers stopped)
 # Pass 2: plain renew — covers DNS-01 certs saved with their own plugin
-certbot renew --standalone --quiet 2>>"$CERTBOT_DEBUG_LOG"
+_certbot renew --standalone --quiet --deploy-hook "touch \$RENEWED_FLAG" 2>>"$CERTBOT_DEBUG_LOG"
 RC=\$?
 if [[ \$RC -ne 0 ]]; then
-    certbot renew --quiet 2>>"$CERTBOT_DEBUG_LOG"
+    _certbot renew --quiet --deploy-hook "touch \$RENEWED_FLAG" 2>>"$CERTBOT_DEBUG_LOG"
     RC=\$?
 fi
 
-# Copy renewed LE certs into the panel/node cert dirs (MRM convention)
+# Copy LE certs into panel/node layouts (per-domain dir AND .cer flat)
 for dir in /etc/letsencrypt/live/*/; do
     domain=\$(basename "\$dir")
     [[ "\$domain" == "README" ]] && continue
-    if [[ -d "\$PANEL_CERTS/\$domain" ]]; then
-        cp -L "\$dir/fullchain.pem" "\$dir/privkey.pem" "\$PANEL_CERTS/\$domain/" 2>/dev/null
-        chmod 644 "\$PANEL_CERTS/\$domain/fullchain.pem" 2>/dev/null
-        chmod 600 "\$PANEL_CERTS/\$domain/privkey.pem" 2>/dev/null
-        log_info "Updated panel cert: \$domain"
-    fi
-    if [[ -d "\$NODE_CERTS/\$domain" && "\$NODE_CERTS" != "\$PANEL_CERTS" ]]; then
-        cp -L "\$dir/fullchain.pem" "\$dir/privkey.pem" "\$NODE_CERTS/\$domain/" 2>/dev/null
-        chmod 644 "\$NODE_CERTS/\$domain/fullchain.pem" 2>/dev/null
-        chmod 600 "\$NODE_CERTS/\$domain/privkey.pem" 2>/dev/null
-        log_info "Updated node cert: \$domain"
-    fi
+    _update_cert_paths "\$domain" >/dev/null 2>&1
 done
 
 restore_services
-restart_panel_services "panel"
-restart_panel_services "node"
+# MRM-045: restart panel/node only when something actually renewed —
+# no more nightly outage for nothing.
+if [[ -f "\$RENEWED_FLAG" ]]; then
+    restart_panel_services "panel"
+    restart_panel_services "node"
+    log_info "Certificates renewed — panel/node restarted"
+fi
+rm -f "\$RENEWED_FLAG"
 
 log_info "Auto-renew finished (certbot rc=\$RC)"
-exit 0
+exit \$RC
 WRAP_EOF
 
     chmod 700 "$wrapper"
@@ -2731,6 +2868,7 @@ main() {
     
     # Initialize
     init_logging
+    recover_stopped_services
     detect_active_panel > /dev/null
     
     # Run menu
