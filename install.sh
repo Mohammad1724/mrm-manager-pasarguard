@@ -7,7 +7,7 @@ INSTALL_DIR="/opt/mrm-manager"
 # verified against checksums.txt (integrity). install.sh itself is bootstrapped
 # via the README curl command and therefore cannot self-verify.
 REPO_BASE_URL="https://raw.githubusercontent.com/Mohammad1724/mrm-manager-pasarguard"
-REPO_REF="v1.5.24"
+REPO_REF="v1.5.25"
 MANAGER_REPO_URL="$REPO_BASE_URL/$REPO_REF"
 VERSION_REGISTRY_URL="$MANAGER_REPO_URL/versions.conf"
 CHECKSUMS_URL="$MANAGER_REPO_URL/checksums.txt"
@@ -257,7 +257,7 @@ rm -f "$VERSION_REGISTRY_FILE"
 
 # Fallback only if the registry answered but carried no version
 if [ -z "$MRM_VERSION" ]; then
-    MRM_VERSION="1.5.24"
+    MRM_VERSION="1.5.25"
     ui_warning "versions.conf answered without MRM_VERSION — assuming ${MRM_VERSION}"
 fi
 
@@ -305,7 +305,7 @@ ensure_dir "$INSTALL_DIR" "$INSTALL_DIR/backup" "$INSTALL_DIR/plugin" "$INSTALL_
 FILES=(
     "utils.sh" "ui.sh" "ssl.sh" "backup.sh" "domain_separator.sh"
     "theme.sh" "special.sh" "diagnostics.sh" "offline.sh"
-    "safe_ops.sh" "monitor.sh" "pg_health.sh" "main.sh" "VERSION" "versions.conf"
+    "safe_ops.sh" "monitor.sh" "pg_health.sh" "extras_backup.sh" "extras_optimize.sh" "extras_safety.sh" "extras_advanced.sh" "main.sh" "VERSION" "versions.conf"
 )
 
 PLUGIN_MODULES=(
@@ -477,7 +477,7 @@ cat > /usr/local/bin/mrm << 'EOF'
 #!/bin/bash
 if [[ "$1" == "--version" || "$1" == "-v" ]]; then
     [ -r /opt/mrm-manager/versions.conf ] && source /opt/mrm-manager/versions.conf
-    echo "MRM Manager ${MRM_VERSION:-$(cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.24")}"
+    echo "MRM Manager ${MRM_VERSION:-$(cat /opt/mrm-manager/VERSION 2>/dev/null || echo "1.5.25")}"
     exit 0
 fi
 exec bash /opt/mrm-manager/main.sh "$@"

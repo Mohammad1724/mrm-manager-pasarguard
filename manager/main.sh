@@ -297,6 +297,10 @@ tools_menu() {
         ui_menu_item 4 "Health Check & Doctor" "PasarGuard health report"
         ui_menu_item 5 "Iran / Offline Mode" "mirrors and local installs"
         ui_menu_item 6 "Monitor & Alerts" "Telegram alerts"
+        ui_menu_item 7 "Optimize & Harden" "BBR, DNS benchmark, MTU, Fail2Ban, UFW"
+        ui_menu_item 8 "Safety & Undo" "timed rollback, undo MRM changes"
+        ui_menu_item 9 "Backup Tools" "verify backups, doctor report, portcheck, alerts"
+        ui_menu_item 10 "Advanced" "HAProxy single port, database convert, send backup"
         ui_menu_back
         ui_select OPT
         case "$OPT" in
@@ -306,6 +310,10 @@ tools_menu() {
             4) bash "$MRM_DIR/pg_health.sh" ;;
             5) bash "$MRM_DIR/offline.sh" ;;
             6) bash "$MRM_DIR/monitor.sh" menu ;;
+            7) bash "$MRM_DIR/extras_optimize.sh" ;;
+            8) bash "$MRM_DIR/extras_safety.sh" ;;
+            9) bash "$MRM_DIR/extras_backup.sh" ;;
+            10) bash "$MRM_DIR/extras_advanced.sh" ;;
             0) return ;;
             *) ui_invalid ;;
         esac
